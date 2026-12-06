@@ -49,7 +49,7 @@
 #define MIN_CONN_INTERVAL                    (uint16_t)(MSEC_TO_UNITS(15, UNIT_1_25_MS))             /**< Minimum acceptable connection interval (11.25 milliseconds). */
 #define MAX_CONN_INTERVAL                    (uint16_t)(MSEC_TO_UNITS(30, UNIT_1_25_MS))             /**< Maximum acceptable connection interval (15 milliseconds). */
 #define SLAVE_LATENCY                        4                                                       /**< Slave latency. */
-#define CONN_SUP_TIMEOUT                     MSEC_TO_UNITS(8000, UNIT_10_MS)                         /**< Connection supervisory timeout (4 seconds). */
+#define CONN_SUP_TIMEOUT                     MSEC_TO_UNITS(8000, UNIT_10_MS)                         /**< Connection supervisory timeout (8 seconds). */
 #define SPEEDUP_FLASH_WRITES                 1 /**< Speedup FLASH writes by changing Softdevice local latency */
 
 #define APP_ADV_INTERVAL                     MSEC_TO_UNITS(25, UNIT_0_625_MS)                        /**< The advertising interval (25 ms.). */
@@ -796,10 +796,16 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
                 p_conn_params.min_conn_interval = p_ble_evt->evt.gap_evt.params.connected.conn_params.min_conn_interval;
                 p_conn_params.max_conn_interval = p_ble_evt->evt.gap_evt.params.connected.conn_params.max_conn_interval;
                 p_conn_params.slave_latency     = SLAVE_LATENCY;
-                p_conn_params.conn_sup_timeout  = p_ble_evt->evt.gap_evt.params.connected.conn_params.conn_sup_timeout;
+                // The central's supervision timeout is sized for its own latency (0). With
+                // SLAVE_LATENCY it must exceed (1 + SLAVE_LATENCY) * max_conn_interval * 2,
+                // which BlueZ's 420 ms at a 48.75 ms interval does not: use our own.
+                p_conn_params.conn_sup_timeout  = CONN_SUP_TIMEOUT;
 
+                // Best effort: if the request is refused the link keeps the central's
+                // parameters. APP_ERROR_CHECK here resets the chip before the first
+                // connection event and the central sees 0x3E (connection failed to be established).
                 err_code = sd_ble_gap_conn_param_update(m_conn_handle, &p_conn_params);
-                APP_ERROR_CHECK(err_code);
+                (void) err_code;
 
             }
             break;
@@ -946,7 +952,8 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
         case BLE_GAP_EVT_DATA_LENGTH_UPDATE_REQUEST:
           // Let Softdevice decide the data length
           // ble_gap_data_length_params_t* param = &evt->evt.gap_evt.params.data_length_update_request.peer_params
-          APP_ERROR_CHECK( sd_ble_gap_data_length_update(m_conn_handle, NULL, NULL) );
+          // Not fatal: a refused reply leaves the default data length.
+          (void) sd_ble_gap_data_length_update(m_conn_handle, NULL, NULL);
         break;
 
         case BLE_GAP_EVT_PHY_UPDATE_REQUEST:
@@ -966,7 +973,9 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
           att_mtu |= 3;
 
           PRINTF("GAP ATT MTU is changed to %d\r\n", att_mtu);
-          APP_ERROR_CHECK( sd_ble_gatts_exchange_mtu_reply(m_conn_handle, att_mtu) );
+          // Not fatal: a failed reply is no reason to reset, though the client may then
+          // have to reconnect before it can make another GATT request.
+          (void) sd_ble_gatts_exchange_mtu_reply(m_conn_handle, att_mtu);
         }
         break;
 
