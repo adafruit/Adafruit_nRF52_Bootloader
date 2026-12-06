@@ -193,11 +193,9 @@ uint32_t ble_dfu_init(ble_dfu_t * p_dfu, ble_dfu_init_t * p_dfu_init);
  * @param[in]   resp_val    Response value.
  *
  * @return      NRF_SUCCESS if the DFU Service has successfully requested the SoftDevice to
- *              send the notification. Otherwise an error code.
- *              This function returns NRF_ERROR_INVALID_STATE if the device is not connected to a
- *              peer or if the DFU service is not initialized or if the notification of the DFU
- *              Status Report characteristic was not enabled by the peer. It returns NRF_ERROR_NULL
- *              if the pointer p_dfu is NULL.
+ *              send the notification, and also when there is no peer to notify (not
+ *              connected, or the peer did not enable the notification): then nothing is sent.
+ *              Otherwise an error code; NRF_ERROR_NULL if the pointer p_dfu is NULL.
  */
 uint32_t ble_dfu_response_send(ble_dfu_t *          p_dfu,
                                ble_dfu_procedure_t  dfu_proc,
@@ -209,11 +207,9 @@ uint32_t ble_dfu_response_send(ble_dfu_t *          p_dfu,
  * @param[in]  num_of_firmware_bytes_rcvd Number of bytes.
  *
  * @return     NRF_SUCCESS if the DFU Service has successfully requested the SoftDevice to send
- *             the notification. Otherwise an error code.
- *             This function returns NRF_ERROR_INVALID_STATE if the device is not connected to a
- *             peer or if the DFU service is not initialized or if the notification of the DFU
- *             Status Report characteristic was not enabled by the peer. It returns NRF_ERROR_NULL
- *             if the pointer p_dfu is NULL.
+ *             the notification, and also when there is no peer to notify (not connected, or the
+ *             peer did not enable the notification): then nothing is sent. Otherwise an error
+ *             code; NRF_ERROR_NULL if the pointer p_dfu is NULL.
  */
 uint32_t ble_dfu_bytes_rcvd_report(ble_dfu_t * p_dfu, uint32_t num_of_firmware_bytes_rcvd);
 
@@ -226,11 +222,9 @@ uint32_t ble_dfu_bytes_rcvd_report(ble_dfu_t * p_dfu, uint32_t num_of_firmware_b
  * @param[in]  num_of_firmware_bytes_rcvd Number of bytes of firmware image received.
  *
  * @return     NRF_SUCCESS if the DFU Service has successfully requested the SoftDevice to send
- *             the notification. Otherwise an error code.
- *             This function returns NRF_ERROR_INVALID_STATE if the device is not connected to a
- *             peer or if the DFU service is not initialized or if the notification of the DFU
- *             Status Report characteristic was not enabled by the peer. It returns NRF_ERROR_NULL
- *             if the pointer p_dfu is NULL.
+ *             the notification, and also when there is no peer to notify (not connected, or the
+ *             peer did not enable the notification): then nothing is sent. Otherwise an error
+ *             code; NRF_ERROR_NULL if the pointer p_dfu is NULL.
  */
 uint32_t ble_dfu_pkts_rcpt_notify(ble_dfu_t * p_dfu, uint32_t num_of_firmware_bytes_rcvd);
 

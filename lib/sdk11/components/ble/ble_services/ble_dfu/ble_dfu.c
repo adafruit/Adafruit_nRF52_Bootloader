@@ -551,9 +551,17 @@ uint32_t ble_dfu_bytes_rcvd_report(ble_dfu_t * p_dfu, uint32_t num_of_firmware_b
         return NRF_ERROR_NULL;
     }
 
-    if ((p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID) || !m_is_dfu_service_initialized)
+    if (!m_is_dfu_service_initialized)
     {
         return NRF_ERROR_INVALID_STATE;
+    }
+
+    if (p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID)
+    {
+        // The peer is gone (e.g. it gave up waiting during a long erase): nothing to
+        // notify. Every caller APP_ERROR_CHECKs the result, and a reset here would leave
+        // a half-done update instead of advertising so that the peer can reconnect.
+        return NRF_SUCCESS;
     }
 
     uint32_t err_code;
@@ -582,7 +590,13 @@ uint32_t ble_dfu_bytes_rcvd_report(ble_dfu_t * p_dfu, uint32_t num_of_firmware_b
         hvx_params.p_data = m_notif_buffer;
 		
         err_code = sd_ble_gatts_hvx(p_dfu->conn_handle, &hvx_params);
-    } while (err_code == NRF_ERROR_RESOURCES);	
+    } while (err_code == NRF_ERROR_RESOURCES);
+
+    if ((err_code == BLE_ERROR_INVALID_CONN_HANDLE) || (err_code == NRF_ERROR_INVALID_STATE))
+    {
+        // Disconnected in the meantime, or notifications not enabled: same as no peer.
+        err_code = NRF_SUCCESS;
+    }
 
     return err_code;	
 }
@@ -595,9 +609,17 @@ uint32_t ble_dfu_pkts_rcpt_notify(ble_dfu_t * p_dfu, uint32_t num_of_firmware_by
         return NRF_ERROR_NULL;
     }
 
-    if ((p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID) || !m_is_dfu_service_initialized)
+    if (!m_is_dfu_service_initialized)
     {
         return NRF_ERROR_INVALID_STATE;
+    }
+
+    if (p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID)
+    {
+        // The peer is gone (e.g. it gave up waiting during a long erase): nothing to
+        // notify. Every caller APP_ERROR_CHECKs the result, and a reset here would leave
+        // a half-done update instead of advertising so that the peer can reconnect.
+        return NRF_SUCCESS;
     }
 
     uint32_t err_code;
@@ -619,7 +641,13 @@ uint32_t ble_dfu_pkts_rcpt_notify(ble_dfu_t * p_dfu, uint32_t num_of_firmware_by
         hvx_params.p_data = m_notif_buffer;
 
         err_code = sd_ble_gatts_hvx(p_dfu->conn_handle, &hvx_params);
-    } while (err_code == NRF_ERROR_RESOURCES);	
+    } while (err_code == NRF_ERROR_RESOURCES);
+
+    if ((err_code == BLE_ERROR_INVALID_CONN_HANDLE) || (err_code == NRF_ERROR_INVALID_STATE))
+    {
+        // Disconnected in the meantime, or notifications not enabled: same as no peer.
+        err_code = NRF_SUCCESS;
+    }
 
     return err_code;	
 }
@@ -634,9 +662,17 @@ uint32_t ble_dfu_response_send(ble_dfu_t         * p_dfu,
         return NRF_ERROR_NULL;
     }
 
-    if ((p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID) || !m_is_dfu_service_initialized)
+    if (!m_is_dfu_service_initialized)
     {
         return NRF_ERROR_INVALID_STATE;
+    }
+
+    if (p_dfu->conn_handle == BLE_CONN_HANDLE_INVALID)
+    {
+        // The peer is gone (e.g. it gave up waiting during a long erase): nothing to
+        // notify. Every caller APP_ERROR_CHECKs the result, and a reset here would leave
+        // a half-done update instead of advertising so that the peer can reconnect.
+        return NRF_SUCCESS;
     }
 
     uint32_t err_code;
@@ -663,6 +699,12 @@ uint32_t ble_dfu_response_send(ble_dfu_t         * p_dfu,
     
         err_code = sd_ble_gatts_hvx(p_dfu->conn_handle, &hvx_params);
     } while (err_code == NRF_ERROR_RESOURCES);
+
+    if ((err_code == BLE_ERROR_INVALID_CONN_HANDLE) || (err_code == NRF_ERROR_INVALID_STATE))
+    {
+        // Disconnected in the meantime, or notifications not enabled: same as no peer.
+        err_code = NRF_SUCCESS;
+    }
 
     return err_code;	
 }
