@@ -89,6 +89,11 @@ uint32_t dfu_image_validate(void);
  */
 uint32_t dfu_image_activate(void);
 
+/**@brief Function for stopping the DFU inactivity timer once ACTIVATE has been accepted while
+ *        the activation itself waits for the link to go down.
+ */
+void dfu_timer_stop(void);
+
 /**@brief Function for reseting the current update procedure and return to initial state.
  *        
  * @details This function call will result in a system reset to ensure correct system behavior.
