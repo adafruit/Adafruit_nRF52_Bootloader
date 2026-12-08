@@ -98,6 +98,7 @@ static uint16_t             m_pkt_notif_target;                                 
 static uint16_t             m_pkt_notif_target_cnt;                                                  /**< Number of packets of firmware data received after sending last Packet Receipt Notification or since the receipt of a @ref BLE_DFU_PKT_RCPT_NOTIF_ENABLED event from the DFU service, which ever occurs later.*/
 static uint8_t            * mp_rx_buffer;                                                            /**< Pointer to a RX buffer.*/
 static bool                 m_tear_down_in_progress  = false;                                        /**< Variable to indicate whether a tear down is in progress. A tear down could be because the application has initiated it or the peer has disconnected. */
+static bool                 m_activate_pending       = false;                                        /**< ACTIVATE received: activate the image once the link is down (its flash writes need the radio idle). */
 static bool                 m_pkt_rcpt_notif_enabled = false;                                        /**< Variable to denote whether packet receipt notification has been enabled by the DFU controller.*/
 static uint16_t             m_conn_handle            = BLE_CONN_HANDLE_INVALID;                      /**< Handle of the current connection. */
 static bool                 m_is_advertising         = false;                                        /**< Variable to indicate if advertising is ongoing.*/
@@ -261,7 +262,10 @@ static void dfu_cb_handler(uint32_t packet, uint32_t result, uint8_t * p_data)
                 {
                     err_code = sd_ble_gap_disconnect(m_conn_handle,
                                                      BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
-                    APP_ERROR_CHECK(err_code);
+                    if (err_code != NRF_ERROR_INVALID_STATE) // peer already closing the link
+                    {
+                        APP_ERROR_CHECK(err_code);
+                    }
                 }
             }
             else
@@ -591,12 +595,24 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
             err_code = dfu_transport_ble_close();
             APP_ERROR_CHECK(err_code);
 
-            // With the S110 Flash API it is safe to initiate the activate before connection is
-            // fully closed.
-            err_code = dfu_image_activate();
-            if (err_code != NRF_SUCCESS)
+            // Activate (erase and write the settings page) only once the link is down: while
+            // it is up, the SoftDevice may not find room for the ~85 ms page erase between
+            // connection events and fails it (NRF_EVT_FLASH_OPERATION_ERROR), which used to
+            // reset the chip with bank 0 still marked invalid.
+            if (IS_CONNECTED())
             {
-                dfu_reset();
+                // Stop the inactivity timer now: its timeout would close the bootloader
+                // before BLE_GAP_EVT_DISCONNECTED could run the activation.
+                dfu_timer_stop();
+                m_activate_pending = true;
+            }
+            else
+            {
+                err_code = dfu_image_activate();
+                if (err_code != NRF_SUCCESS)
+                {
+                    dfu_reset();
+                }
             }
             break;
 
@@ -829,6 +845,15 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
 
             m_conn_handle = BLE_CONN_HANDLE_INVALID;
 
+            if (m_activate_pending)
+            {
+                m_activate_pending = false;
+                if (dfu_image_activate() != NRF_SUCCESS)
+                {
+                    dfu_reset();
+                }
+            }
+
             break;
 
         case BLE_GAP_EVT_CONN_PARAM_UPDATE:
@@ -860,7 +885,10 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
             {
                 err_code = sd_ble_gap_disconnect(m_conn_handle,
                                                  BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
-                APP_ERROR_CHECK(err_code);
+                if (err_code != NRF_ERROR_INVALID_STATE) // peer already closing the link
+                {
+                    APP_ERROR_CHECK(err_code);
+                }
             }
             break;
 
@@ -1089,6 +1117,7 @@ uint32_t dfu_transport_ble_update_start(void)
     uint32_t err_code;
 
     m_tear_down_in_progress = false;
+    m_activate_pending      = false;
     m_pkt_type              = PKT_TYPE_INVALID;
 
     dfu_register_callback(dfu_cb_handler);
@@ -1135,9 +1164,13 @@ uint32_t dfu_transport_ble_close()
 
     if (IS_CONNECTED())
     {
-        // Disconnect from peer.
+        // Disconnect from peer. NRF_ERROR_INVALID_STATE: the peer is already closing the
+        // link (e.g. right after ACTIVATE); BLE_GAP_EVT_DISCONNECTED still follows.
         err_code = sd_ble_gap_disconnect(m_conn_handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
-        APP_ERROR_CHECK(err_code);
+        if (err_code != NRF_ERROR_INVALID_STATE)
+        {
+            APP_ERROR_CHECK(err_code);
+        }
     }
     else
     {
