@@ -1137,7 +1137,13 @@ class RunLock(PrivateLocks):
         self.assertLessEqual({'default', 'base.uf2', *kept}, self.left)
 
   def test_a_run_dir_that_cannot_be_reclaimed_is_named_and_leaves_the_result(self):
-    with mock.patch.object(ht.shutil, 'rmtree', side_effect=OSError('busy')):
+    rmtree = shutil.rmtree
+
+    def busy(path, **kw):   # only the run dir's: from Python 3.14 TemporaryDirectory calls shutil.rmtree too
+      if Path(path).name == 'default':
+        raise OSError('busy')
+      rmtree(path, **kw)
+    with mock.patch.object(ht.shutil, 'rmtree', busy):
       code, _, res = self.run_cmd(restored={'pass': True, 'state': 'fixture running'}, fork=True)
     row = res['results'][0]
     self.assertEqual((code, row['pass'], row['detail']), (0, True, 'run dir not reclaimed: OSError: busy'))
