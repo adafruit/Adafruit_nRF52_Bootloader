@@ -61,7 +61,7 @@ UF2_MAGIC = (0x0A324655, 0x9E5D5157, 0x0AB16F30)
 UF2_FLAG_FAMILY = 0x2000
 JLINK_SPEED = 4000
 ERASEALL_WAIT_MS = 1000      # tERASEALL is at most 169 ms (PS v1.7 4.3.10); READY is read after it
-PROBE_TIMEOUT, INSTALL_TIMEOUT, NRFUTIL_TIMEOUT = 60, 180, 120
+PROBE_TIMEOUT, INSTALL_TIMEOUT, NRFUTIL_TIMEOUT, PREFLIGHT_TIMEOUT = 60, 180, 120, 30
 # a dual-bank serial transfer cut short: about 240 KiB, which adafruit-nrfutil needs ~6 s of erase wait (dfu
 # serial get_erase_wait_time) and ~16 s at the DK's ~15 KB/s to send; its bound ends it about a third in
 CUT_PAGES, CUT_AFTER = 60, 12
@@ -75,6 +75,18 @@ SETTLE = 1.0                 # s after a tool exits for its descendants to be pr
 SYS_DEV = '/sys/dev'          # {block,char}/MAJ:MIN: a device node's sysfs device
 # the DUT-side tools a run or manual command starts, each with the options naming its drive or tty
 DUT_TOOLS = {'mcopy': ('-i',), 'adafruit-nrfutil': ('-p', '--port'), 'hil_test.py': ('--dev',)}
+# those of them whose C or C extension code parses what the DUT serves: spawned confined (confined), each with arguments
+# that only show its usage, and what that says
+CONFINED = {'mcopy': (['-i', '/dev/null', '--version'], 'Mtools version'),
+            'adafruit-nrfutil': (['dfu', 'serial', '-p', '/dev/null', '--help'], 'Usage:')}
+CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # read beside /usr
+# x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
+# host runs commands for whoever connects), no file metadata and no signal
+DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
+                   90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
+                   188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
+                   132, 235, 261, 280, 469,                   # utime, utimes, futimesat, utimensat, file_setattr
+                   62, 129, 200, 234, 297, 424)               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
 DUT_SCAN_BOUND = 20.0         # s for dut_tools' scan and pgrep: a cmdline read takes the target's mm lock, can block
 UICR_NRFFW = (0x10001014, 0x1000101C)   # NRFFW[0] bootloader address, NRFFW[1] MBR parameter page
 ARTIFACTS = {'elf', 'hex', 'hexMbr', 'map', 'merged', 'uf2Mbr', 'update', 'zip'}   # check_build.expected_artifacts
@@ -563,20 +575,58 @@ def signing_key():
 
 # ------------------------------------------------------------------ processes
 
+def syscall_filter():
+  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, and any call of another ABI (i386, x32), whose
+  numbers differ, fail with EPERM."""
+  n = len(DENIED_SYSCALLS)
+  load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06   # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JGE|K, BPF_RET|K
+  code = [(load, 0, 0, 4), (equal, 0, n + 3, 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
+          (load, 0, 0, 0), (at_least, n + 1, 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
+          *((equal, n - i, 0, nr) for i, nr in enumerate(DENIED_SYSCALLS)),
+          (ret, 0, 0, 0x7FFF0000), (ret, 0, 0, 0x00050000 | errno.EPERM)]   # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
+  return b''.join(struct.pack('<HBBI', *insn) for insn in code)
+
+
+def confined(argv, dev, run_dir, scratch, seccomp):
+  """`argv`, a CONFINED tool on the device node `dev`, behind util-linux setpriv, which execs it only once all of this
+  holds (its do_landlock and do_seccomp_filter exit otherwise): no new privileges, the filter file `seccomp`, and of
+  the file system only /usr, the tool's venv, CONFINED_FILES and `run_dir` to read, `dev` to read and write, and
+  `scratch` for plain files and dirs. `run_dir` stays read-only: the harness and J-Link write to and load from its
+  files, unconfined."""
+  run = 'execute,read-file,read-dir'
+  venv = Path(shutil.which(argv[0]) or argv[0]).resolve().parents[1]
+  rules = [(run, '/usr'), *([(run, venv)] if (venv / 'pyvenv.cfg').is_file() else []),
+           *(('read-file', f) for f in CONFINED_FILES if os.path.exists(f)), ('read-file', run_dir),
+           ('read-file,write-file', dev),
+           ('read-file,read-dir,write-file,truncate,make-reg,make-dir,remove-file,remove-dir', scratch)]
+  return ['setpriv', '--no-new-privs', '--seccomp-filter', str(seccomp), '--landlock-access', 'fs',
+          *(a for access, path in rules for a in ('--landlock-rule', f'path-beneath:{access}:{path}')), '--', *argv]
+
+
+def effective(argv):
+  """argv as hil_flash._program gives it, the program's basename first; a confined tool's is the tool, which its setpriv
+  execs."""
+  program = provider()._program(argv)
+  if program[0] == 'setpriv' and '--' in program:
+    return provider()._program(program[program.index('--') + 1:])
+  return program
+
+
 class Tools:
   """Every child runs under hil_process.run_tracked, which proves its process tree ended (`cleanup` 'done') or names
   a receipt; one that is not proven ended stops the battery (NotEnded) and its receipt goes to the board's cleanup log.
-  run_tracked keeps a child's files in `dir` until it is proven ended, for resolve_restored to recheck its receipt."""
+  run_tracked keeps a child's files in `dir` until it is proven ended, for resolve_restored to recheck its receipt.
+  spawn confines each CONFINED tool that names a device."""
   def __init__(self, workdir, log):
     self.dir, self.log, self.receipts = process().state_dir(str(workdir), 'ops'), log, []
+    self.run_dir, self.seccomp = Path(workdir), Path(workdir) / 'confined.bpf'
+    self.seccomp.write_bytes(syscall_filter())
 
   def run(self, cmd, cwd=None, *, env=None, timeout):
     """hil_flash's runner contract: a CompletedProcess carrying `cleanup` and `receipt`."""
-    if env:
-      raise ValueError('no tool here takes an environment')
     argv = [str(a) for a in cmd]
     try:
-      r = process().run_tracked(argv, cwd=cwd, timeout=timeout, settle=SETTLE, state_dir=self.dir, quiet=True)
+      r = process().run_tracked(argv, cwd=cwd, env=env, timeout=timeout, settle=SETTLE, state_dir=self.dir, quiet=True)
     except BaseException as e:
       self.note(argv, getattr(e, 'cleanup', 'unknown'), getattr(e, 'receipt', None))
       raise
@@ -588,7 +638,7 @@ class Tools:
 
   def note(self, argv, cleanup, receipt):
     if cleanup != 'done' or receipt is not None:
-      self.receipts.append({'cmd': argv[0], 'cleanup': cleanup, 'receipt': receipt})
+      self.receipts.append({'cmd': effective(argv)[0], 'cleanup': cleanup, 'receipt': receipt})
 
   def check(self, what):
     if self.receipts:
@@ -602,9 +652,27 @@ class Tools:
 
   def spawn(self, argv, timeout):
     """(exit, output) of a bounded child; exit 124 on the bound."""
-    r = self.run(argv, timeout=timeout)
-    self.check(Path(str(argv[0])).name)
+    argv = [str(a) for a in argv]
+    program = effective(argv)
+    if program[0] in CONFINED and (dev := tool_device(program)):
+      with tempfile.TemporaryDirectory(prefix='hil-dut-', ignore_cleanup_errors=True) as scratch:
+        r = self.run(confined(argv, dev, self.run_dir, scratch, self.seccomp), env={'TMPDIR': scratch}, timeout=timeout)
+    else:
+      r = self.run(argv, timeout=timeout)
+    self.check(program[0])
     return r.returncode, process().cmd_stdout_text(r.stdout) + process().cmd_stdout_text(r.stderr or '')
+
+  def prove_confinement(self, *tools):
+    """Refused unless each of `tools` starts confined here, on /dev/null: before any hardware access."""
+    for tool in tools:
+      args, shows = CONFINED[tool]
+      try:
+        code, out = self.spawn([tool, *args], PREFLIGHT_TIMEOUT)
+      except (StepFail, OSError) as e:
+        code, out = None, f'{type(e).__name__}: {e}'
+      if shows not in out:
+        raise Refused(f'{tool} does not start confined (util-linux setpriv with landlock on x86-64, SKILL.md '
+                      f'Execution): exit {code}: {out.strip()[-200:]}')
 
   def child_json(self, argv, timeout, what):
     code, out = self.spawn([sys.executable, '-B', __file__, *argv], timeout)
@@ -1352,7 +1420,7 @@ def dut_nodes(argv, pid=None):
   without `serial` (genpkg), or its device is a file or gone: a node gone cannot reach the board's current device.
   Refused when it cannot tell: the device or the fds cannot be read, or the tool names no device and `pid` is None.
   A run_tracked supervisor is the tool its job runs (supervised_nodes)."""
-  program = provider()._program(argv)
+  program = effective(argv)
   if program[:2] == ['hil_process.py', '--supervise']:
     return supervised_nodes(argv, program[2:3], pid)
   dev = tool_device(program)
@@ -1366,7 +1434,7 @@ def dut_nodes(argv, pid=None):
 
 
 def tool_device(program):
-  """The device a DUT-side tool names, `program` its command line as _program gives it; '' when it names none, None
+  """The device a DUT-side tool names, `program` its command line as effective gives it; '' when it names none, None
   when it is no such tool or adafruit-nrfutil without `serial` (genpkg)."""
   name, *args = program
   if name not in DUT_TOOLS or name == 'hil_test.py' and args[:1] not in (['fat-read'], ['flush']) \
@@ -1394,7 +1462,7 @@ def supervised_nodes(argv, job, pid):
     if any(name in cmd for name in DUT_TOOLS):
       raise Refused(f'run_tracked supervisor of a shell command naming a DUT-side tool: {" ".join(argv)}')
     return []
-  dev = tool_device(provider()._program(cmd))
+  dev = tool_device(effective(cmd))
   if dev is None:
     return []
   if not dev:
@@ -1569,6 +1637,7 @@ def cmd_run(args, argv):
     try:
       bat = Battery(board, f, run_dir, log, args.fail_at, args.profile, home)
       row['steps'] = bat.steps   # appended to as the battery runs
+      bat.tools.prove_confinement(*CONFINED)
     except OSError as e:
       raise Refused(f'ops dir in {run_dir}: {type(e).__name__}: {e}')
   except Refused as e:
@@ -1668,6 +1737,7 @@ def cmd_manual(args, argv):
       f = facts(args.board, rrow, copies, workdir / 'default')
       try:
         bat = Battery(board, f, workdir, workdir / 'hil.log')
+        bat.tools.prove_confinement('mcopy')   # install too: the restore that must follow it copies
       except OSError as e:
         raise Refused(f'ops dir in {workdir}: {type(e).__name__}: {e}')
       try:

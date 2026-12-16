@@ -3,9 +3,10 @@
 A roster entry is commissioned when its serial, its UF2 drive and its re-entry path are proven on the board; until
 then it has no `nrf52.reentry` and `run` refuses it.
 
-1. Host: `JLinkExe`, `mcopy` (mtools) and `adafruit-nrfutil` (the farm's hil-venv) on `PATH`, the board's CDC tty
-   readable and writable by the runner (the `dialout` or rig group); no automounter takes the drive (`udisks2` absent,
-   or a udev rule setting `UDISKS_IGNORE=1` for the board's VID:PID); the nRF USB port (DK: J3) cabled to the host.
+1. Host: `JLinkExe`, `mcopy` (mtools), `adafruit-nrfutil` (the farm's hil-venv) and util-linux `setpriv` with landlock
+   (SKILL.md Execution; Debian 13 has both) on `PATH`, the board's CDC tty readable and writable by the runner (the
+   `dialout` or rig group); no automounter takes the drive (`udisks2` absent, or a udev rule setting `UDISKS_IGNORE=1`
+   for the board's VID:PID); the nRF USB port (DK: J3) cabled to the host.
 2. Hold the lock (SKILL.md Reservation), then read the serial with one J-Link session, `mem32 10000060 2`
    (FICR DEVICEID[0], DEVICEID[1]: nRF52840 PS v1.7 4.4.1.3). The bootloader's serial is DEVICEID[1] then
    DEVICEID[0] as 16 upper-case hex digits; it is the entry's `uid`. Note UICR (`mem32 10001200 4`, `mem32 10001014

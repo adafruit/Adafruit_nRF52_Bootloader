@@ -63,7 +63,8 @@ this checkout, so a fork that changes its USB identity, SoftDevice or linker scr
 `install` and `restore` never take such a build: recover a board from one of this repository.
 
 Admission checks the files, not what the code does: a fork's firmware runs unrestricted on the shared DK and can lock
-its debug port (Recovery, a locked debug port).
+its debug port (Recovery, a locked debug port). On the host only the
+kernel, confined tools and the Python FAT reader parse what it serves over USB (Execution).
 
 ## Execution
 
@@ -76,10 +77,12 @@ python3 .claude/skills/hil-contract/scripts/hil_test.py run -b pca10056 \
 ```
 
 `--base-dir` holds the roster's `selfUpdateBase` file, downloaded from that release; `run` refuses bytes that do not
-hash as pinned and copies them into the run dir. `adafruit-nrfutil` (the farm's hil-venv) and `mcopy` must be on
-`PATH`. `run` takes the lock itself (no pre-hold) and runs one board's battery of one profile, `--profile` (default
-`default`), for up to about six minutes (`default` 3-6, `dualbank` and `signed` about 2-3 on the DK); its last stdout
-line is the JSON report and its exit is final. The `default` battery, each step judged from its own evidence:
+hash as pinned and copies them into the run dir. `adafruit-nrfutil` (the farm's hil-venv), `mcopy` and util-linux
+`setpriv` with landlock must be on `PATH`, on an x86-64 host: a tool that does not start confined (below) refuses the
+command, exit 2, before any hardware access. `run` takes the lock itself (no pre-hold) and runs one board's battery of
+one profile, `--profile` (default `default`), for up to about six minutes (`default` 3-6, `dualbank` and `signed` about
+2-3 on the DK); its last stdout line is the JSON report and its exit is final. The `default` battery, each step judged
+from its own evidence:
 
 1. `install`: ERASEALL through NVMC with the CPU halted (nRF52840 errata [184]), `READY` read back, the merged HEX
    (MBR, SoftDevice, bootloader, UICR) loaded and each of its runs verified with `verifybin`, then reset.
@@ -162,6 +165,14 @@ reader and flush) runs under agentrc's `hil_process.run_tracked` with its files 
 (`hil_process.state_dir`); one whose process tree is not proven ended stops the battery, skips the restore and its
 receipt goes to the board's cleanup log, which a later restore rechecks (Recovery).
 
+`mcopy` and `adafruit-nrfutil dfu serial` parse what the DUT serves, so every one runs confined, whoever built the
+firmware (`hil_test.py` `confined`): `setpriv` sets no-new-privileges, a seccomp filter and landlock rules, then execs
+the tool. It reads `/usr`, its own venv, three files of `/etc` and the run dir, writes only its device node and a
+private temporary dir deleted after it, and opens no socket, changes no file's mode, owner, times or xattrs, signals no
+process through the kill calls and traces none outside itself. A tool its DUT took over still has its own environment,
+the files above, that device's ioctls and its output in `hil.log`, and can use up CPU, memory or disk until its bound.
+JLinkExe, `genpkg` (the harness's own input) and the Python FAT reader are not confined.
+
 ### CI
 
 `.github/workflows/hil.yml` runs the batteries for a pull request from this repository (a fork's is only built) and for
@@ -200,11 +211,12 @@ harness or of the sources the facts come from, which was not used: test those fr
   each `mcopy`, `adafruit-nrfutil dfu serial` or `hil_test.py fat-read|flush` on the host whose device (`-i`, `-p`,
   `--dev`, a relative one under the tool's cwd; naming none, each node it holds open) is a node of the USB device with
   the board's serial (`dut_tools`); a `hil_process.py --supervise` supervisor counts as the tool its job names, which
-  it launches after its caller's hello, so a caller killed before then leaves it about to. A tool on a node gone, of no
-  USB device or of one with no or another serial is not the board's, so another project's tools on a shared host do
-  not refuse. It cannot tell, and refuses, when a tool's device, a device-less tool's fds or a supervisor's job cannot
-  be read, a supervisor's tool names no device, or a device's USB serial cannot be read while the board is not seen
-  at another port (it is one USB device), or the scan does not finish in `DUT_SCAN_BOUND` s. It scans every uid's
+  it launches after its caller's hello, so a caller killed before then leaves it about to; a confined tool counts
+  through its `setpriv` too, in a job or before the exec. A tool on a node gone, of no USB device or of one with no or
+  another serial is not the board's, so another project's tools on a shared host do not refuse. It cannot tell, and
+  refuses, when a tool's device, a device-less tool's fds or a supervisor's job cannot be read, a supervisor's tool
+  names no device, or a device's USB serial cannot be read while the board is not seen at another port (it is one USB
+  device), or the scan does not finish in `DUT_SCAN_BOUND` s. It scans every uid's
   processes, not only its own: the farm's runner and the admin's manual session share the board as different uids,
   so another uid's tool whose device, cwd or fds cannot be read refuses rather than being skipped. The check is
   a limited snapshot (its docstring): a GDB client attached to a server, a tool whose device node was reused by
