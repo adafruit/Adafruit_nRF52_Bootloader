@@ -1175,7 +1175,7 @@ class RunLock(PrivateLocks):
   def test_a_run_dir_that_cannot_be_reclaimed_is_named_and_leaves_the_result(self):
     rmtree = shutil.rmtree
 
-    def busy(path, **kw):   # only the run dir's: from Python 3.14 TemporaryDirectory calls shutil.rmtree too
+    def busy(path, **kw):   # only the run dir's: TemporaryDirectory can call shutil.rmtree too
       if Path(path).name == 'default':
         raise OSError('busy')
       rmtree(path, **kw)
@@ -1793,6 +1793,12 @@ class Verdict(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+  def test_the_harness_and_so_its_children_hold_no_stdin_of_the_caller(self):
+    with tempfile.TemporaryFile() as stdin:   # a file flushes, /dev/null refuses to
+      p = subprocess.run([sys.executable, '-B', SCRIPTS / 'hil_test.py', 'flush', '--dev', '/dev/stdin'], stdin=stdin,
+                         capture_output=True, text=True)
+    self.assertEqual((p.returncode, json.loads(p.stdout)), (1, {'ok': False, 'errno': 'EINVAL'}), p.stderr)
+
   def test_run_refuses_a_board_pending_commissioning(self):
     buf = io.StringIO()
     entry = {**REGISTRY_ENTRY, 'nrf52': {}}

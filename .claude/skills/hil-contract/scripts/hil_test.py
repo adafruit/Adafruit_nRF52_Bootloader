@@ -1915,4 +1915,6 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+  # every child inherits fd 0: a tool the DUT took over would hold the operator's terminal
+  os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
   sys.exit(main())
