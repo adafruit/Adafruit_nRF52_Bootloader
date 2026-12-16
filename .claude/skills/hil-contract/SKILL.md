@@ -62,6 +62,9 @@ init packet that names, since `adafruit-nrfutil` opens the names in a manifest u
 this checkout, so a fork that changes its USB identity, SoftDevice or linker script is refused or fails a step.
 `install` and `restore` never take such a build: recover a board from one of this repository.
 
+Admission checks the files, not what the code does: a fork's firmware runs unrestricted on the shared DK and can lock
+its debug port (Recovery, a locked debug port).
+
 ## Execution
 
 On the rig, from a clean checkout at the record's HEAD (exit 2 otherwise):
@@ -289,6 +292,12 @@ retries a fail once per `hil` Caller rules.
   `ProbeCheckInconclusive` says what the check could not read.
 - A J-Link that no longer connects: agentrc's `usb-kernel-recover` rungs, then the registry's `flasher_recover`
   (openocd `nrf52.cfg`). An APPROTECT recover is never automatic.
+- A locked debug port: firmware can write UICR.APPROTECT, and from the next reset access port protection blocks the
+  debugger from every CPU register and memory address (nRF52840 PS v1.7 4.8.2), so `install` and `restore` cannot
+  reach the CPU and exit 4. The board goes to the human: a CTRL-AP ERASEALL, which erases flash, UICR and RAM, reopens
+  the port (no command for it is demonstrated on the rig yet), then a passing `restore` of a build of this repository.
+  With the watchdog enabled that erase can fail and is tried again; with a watchdog timeout under 1 ms the loss may be
+  permanent (errata [176]).
 - A UF2 drive that never enumerates after a passing `install`: check the DK's nRF USB cable (J3) and the hub port;
   `usb-kernel-recover`.
 

@@ -99,7 +99,8 @@ def check_package(path):
     image = want(manifest['softdevice_bootloader'], dict, 'softdevice_bootloader')
     if {'manifest.json', image.get('bin_file'), image.get('dat_file')} != set(names):
       raise ht.Refused(f'{path.name}: its manifest names other files than it holds')
-    z.testzip()
+    if (bad := z.testzip()) is not None:
+      raise ht.Refused(f'{path.name}: {bad} is damaged')
 
 
 def admit(record, board, profile, roster, out):

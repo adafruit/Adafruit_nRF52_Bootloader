@@ -375,15 +375,17 @@ def facts(board, row, copies, workdir):
   if len(versions) != int(drive):
     raise Refused(f'{copies["merged"].name}: expected {int(drive)} "UF2 Bootloader <version>" string, found '
                   f'{len(versions)}')
+  into = Path(workdir) / 'runs'   # apart from the artifacts, whose names a fork's record chooses
+  into.mkdir()
   for a, b in hex_runs:
-    (Path(workdir) / f'run-{a:08x}.bin').write_bytes(b)
+    (into / f'run-{a:08x}.bin').write_bytes(b)
   return {'mcu': mcu, 'family': APP_FAMILY[mcu], 'appStart': MBR_SIZE + int(sd_size, 0),
           'bank1': bank1, 'ramEnd': int(ram[1], 16) + int(ram[2], 16), 'vid': int(vid, 0), 'pid': int(pid, 0),
           'cdcPid': int(cdc_pid, 0),
           'boardId': board_id.strip('"'), 'version': versions.pop().decode() if drive else None, 'drive': drive,
           'softdevice': f'S{row["softdevice"]["name"][1:]} {row["softdevice"]["version"]}',
           'hex': str(copies['merged']), 'update': str(copies['update']), 'zip': str(copies['zip']),
-          'runs': [(a, str(Path(workdir) / f'run-{a:08x}.bin')) for a, _ in hex_runs]}
+          'runs': [(a, str(into / f'run-{a:08x}.bin')) for a, _ in hex_runs]}
 
 
 def has_drive(row):

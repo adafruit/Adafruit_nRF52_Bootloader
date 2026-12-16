@@ -176,6 +176,21 @@ class Fork(unittest.TestCase):
         self.assertRefused(why)
     self.assertEqual(list(self.out.rglob('run-*')), [], 'the last is refused before a file per run')
 
+  def test_the_run_files_replace_no_artifact_whatever_its_name(self):
+    for name in ('merged', 'update'):
+      with self.subTest(name=name):
+        row = self.doc['boards'][0]
+        artifacts = {**row['artifacts'], name: f'cmake-build/cmake-build-{BOARD}/run-00000000.bin'}
+        with mock.patch.dict(row, artifacts=artifacts, sha256=dict(row['sha256'])):
+          self.put(name, merged() if name == 'merged' else name)
+          self.admit()
+          work = Path(tempfile.mkdtemp(dir=self.tmp))
+          _, admitted, copies = ht.admit(self.out / 'record.json', BOARD, ROSTER, work, tree=self.out)
+          got = ht.facts(BOARD, admitted, copies, work / 'default')
+        for k, path in copies.items():
+          self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), admitted['sha256'][k], k)
+        self.assertEqual(Path(got['runs'][0][1]).read_bytes(), b'\0')
+
   def test_refuses_a_package_adafruit_nrfutil_would_open_outside_its_directory(self):
     self.put('zip', package())
     self.admit()
@@ -188,6 +203,7 @@ class Fork(unittest.TestCase):
                       (package({'dfu_version': 1, 'application': image}), 'no SoftDevice and bootloader'),
                       (package(members={'../../evil': 'x', 'sd_bl.dat': None}), 'not a manifest'),
                       (package(members={'more': 'x'}), 'not a manifest'),
+                      (package().replace(b'xx', b'xy', 1), 'sd_bl.bin is damaged'),
                       (package(members={'sd_bl.bin': bytes(hf.MAX_PACKAGE + 1)}), 'unpacks past')):
       with self.subTest(why=why):
         self.put('zip', data)
