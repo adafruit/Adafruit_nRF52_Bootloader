@@ -36,6 +36,8 @@ API = 1   # agentrc_source.py's API this bootstrap speaks
 # roots of the identity a HIL record binds: their closure (each file's FILES, transitively) holds every agentrc script
 # this repository loads or runs
 SCRIPTS = (
+  'skills/hil/scripts/fork_firmware.py',
+  'skills/hil/scripts/gh_pr_comment.py',
   'skills/hil/scripts/hil_boards.py',
   'skills/hil/scripts/hil_flash.py',
   'skills/hil/scripts/hil_lock.py',

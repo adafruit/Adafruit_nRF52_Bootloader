@@ -50,6 +50,26 @@ string (none in a SIGNED_FW build, which has no drive), VID, the UF2 and CDC-onl
 `board.h`, the app start (`MBR_SIZE` plus the SoftDevice's `SD_FLASH_SIZE`) and the RAM end from the record's
 SoftDevice and the MCU's linker script.
 
+### Fork
+
+`hil_test.py run --firmware-only` takes the build of a fork's pull request as data (agentrc's `hil` skill, Fork pull
+requests): every program on the rig is this checkout's. `hil_fork.py admit` checks it first, in a process with limited
+CPU time and memory, and passes on only the files the record names for the profile and the default's, each a plain file
+of that profile's build dir that hashes as recorded, and the roster's `selfUpdateBase` file by the roster's own sha256.
+Dropped from the checks above are the commit, cleanliness, submodules, roster and agentrc identity, none of which a
+fork's record could vouch for; every other one stays. The release package must hold its manifest and the one image and
+init packet that names, since `adafruit-nrfutil` opens the names in a manifest unchecked. The board's facts come from
+this checkout, so a fork that changes its USB identity, SoftDevice or linker script is refused or fails a step.
+`install` and `restore` never take such a build: recover a board from one of this repository.
+
+When the run ends, whatever its result, its run dir keeps only `hil.log`, `ops` and the report, so repeated fork runs
+do not fill the rig's disk; the firmware stays in the fork run's `hil-build` artifact. A run with a tool not proven
+ended keeps everything, since that tool may still use the copies, and so does one killed before its end.
+
+Admission checks the files, not what the code does: a fork's firmware runs unrestricted on the shared DK and can lock
+its debug port (Recovery, a locked debug port). On the host only the kernel, confined tools and the Python FAT reader
+parse what it serves over USB (Execution).
+
 ## Execution
 
 On the rig, from a clean checkout at the record's HEAD (exit 2 otherwise):
@@ -61,10 +81,12 @@ python3 .claude/skills/hil-contract/scripts/hil_test.py run -b pca10056 \
 ```
 
 `--base-dir` holds the roster's `selfUpdateBase` file, downloaded from that release; `run` refuses bytes that do not
-hash as pinned and copies them into the run dir. `adafruit-nrfutil` (the farm's hil-venv) and `mcopy` must be on
-`PATH`. `run` takes the lock itself (no pre-hold) and runs one board's battery of one profile, `--profile` (default
-`default`), for up to about six minutes (`default` 3-6, `dualbank` and `signed` about 2-3 on the DK); its last stdout
-line is the JSON report and its exit is final. The `default` battery, each step judged from its own evidence:
+hash as pinned and copies them into the run dir. `adafruit-nrfutil` (the farm's hil-venv), `mcopy` and util-linux
+`setpriv` with landlock must be on `PATH`, on an x86-64 host: a tool that does not start confined (below) refuses the
+command, exit 2, before any hardware access. `run` takes the lock itself (no pre-hold) and runs one board's battery of
+one profile, `--profile` (default `default`), for up to about six minutes (`default` 3-6, `dualbank` and `signed` about
+2-3 on the DK); its last stdout line is the JSON report and its exit is final. The `default` battery, each step judged
+from its own evidence:
 
 1. `install`: ERASEALL through NVMC with the CPU halted (nRF52840 errata [184]), `READY` read back, the merged HEX
    (MBR, SoftDevice, bootloader, UICR) loaded and each of its runs verified with `verifybin`, then reset.
@@ -85,7 +107,8 @@ line is the JSON report and its exit is final. The `default` battery, each step 
    running: one pulse, then two 1500 ms apart; then two 150 ms apart bring the drive back, `INFO_UF2.TXT` as in `dfu`.
 8. `serial`, `app-ran-c`: GPREGRET = 0x4E and SYSRESETREQ enumerate the bootloader as the CDC-only device (its PID and
    the roster serial, one tty, no drive); `adafruit-nrfutil dfu genpkg --dev-type 0x0052` packages app C and `dfu
-   serial --singlebank` sends it ("Device programmed." required: it exits 0 on a failed upgrade); app C runs.
+   serial --singlebank` sends it ("Device programmed." required: it exits 0 on a failed upgrade); once the CDC device
+   left, app C runs.
 9. `update-base`: from the drive (re-entered through GPREGRET), the pinned release's update UF2 copied: the bootloader
    stages it at the top of the app region and the MBR copies it over itself; app C still runs, and re-entered, the
    drive names the release's version. `update`: the record's `update-*_nosd.uf2` the same way, back to the candidate's
@@ -147,11 +170,20 @@ reader and flush) runs under agentrc's `hil_process.run_tracked` with its files 
 (`hil_process.state_dir`); one whose process tree is not proven ended stops the battery, skips the restore and its
 receipt goes to the board's cleanup log, which a later restore rechecks (Recovery).
 
+`mcopy` and `adafruit-nrfutil dfu serial` parse what the DUT serves, so every one runs confined, whoever built the
+firmware (`hil_test.py` `confined`): `setpriv` sets no-new-privileges, a seccomp filter and landlock rules, then execs
+the tool. It reads `/usr`, its own venv, three files of `/etc` and the run dir, writes only its device node and a
+private temporary dir deleted after it, and opens no socket, SysV IPC object or POSIX queue and changes no file's mode,
+owner, times or xattrs. It signals no process through the kill calls or as a descriptor's owner (`F_SETOWN`), changes no
+other process's limits, priority or scheduling, and traces none outside itself. A tool its DUT took over still has its
+own environment, the files above, that device's ioctls and its output in `hil.log`, and can use up CPU, memory or disk
+until its bound. JLinkExe, `genpkg` (the harness's own input) and the Python FAT reader are not confined.
+
 ### CI
 
-`.github/workflows/hil.yml` runs the batteries for a pull request from this repository (never a fork) and for a
-dispatch naming boards (`fail_at` for acceptance only, passed to each profile whose battery has that step; a step of no
-profile fails the job). `select` runs the selector above against the merge base and reports a board pending
+`.github/workflows/hil.yml` runs the batteries for a pull request from this repository (a fork's is only built) and for
+a dispatch naming boards (`fail_at` for acceptance only, passed to each profile whose battery has that step; a step of
+no profile fails the job). `select` runs the selector above against the merge base and reports a board pending
 commissioning as uncovered; `hil-build` builds each board's HIL record, every profile, on a hosted runner with CI's
 arm-gcc and the agentrc pin, downloads each board's `selfUpdateBase` release asset into `cmake-build/hil-base/`, and
 uploads them with the record's artifacts; `hil-run`, on the rig's `nrf52-bootloader` runner (agentrc
@@ -161,6 +193,14 @@ uploads them with the record's artifacts; `hil-run`, on the rig's `nrf52-bootloa
 builds nothing. `pr-comment` posts the sticky `hil-report` comment (`hil_comment.py`), one table per board and profile,
 only from the newest attempt of the newest run for the PR's head, judging each newest report by the report core's
 shared run rules. Runs are never cancelled: a newer push waits.
+
+For a fork's pull request `.github/workflows/hil_comment.yml`, which `workflow_run` always takes from the default
+branch, starts when that run ends. `plan` finds the pull request and reads the fork's selection, of which only
+commissioned boards of this roster go on (`hil_comment.py fork-plan`). `hil-run-fork` is the rig job: a default-branch
+checkout running `run --firmware-only` (Build, Fork) over the fork's `hil-build` per board and profile, in the same
+`hil-state`, its directory named for its own run. `hil-comment` posts the same sticky comment from that run's own
+reports, never one the fork's run uploaded, names the harness commit, and lists what the pull request changes of the
+harness or of the sources the facts come from, which was not used: test those from a branch of this repository.
 
 ## Reservation
 
@@ -177,11 +217,12 @@ shared run rules. Runs are never cancelled: a newer push waits.
   each `mcopy`, `adafruit-nrfutil dfu serial` or `hil_test.py fat-read|flush` on the host whose device (`-i`, `-p`,
   `--dev`, a relative one under the tool's cwd; naming none, each node it holds open) is a node of the USB device with
   the board's serial (`dut_tools`); a `hil_process.py --supervise` supervisor counts as the tool its job names, which
-  it launches after its caller's hello, so a caller killed before then leaves it about to. A tool on a node gone, of no
-  USB device or of one with no or another serial is not the board's, so another project's tools on a shared host do
-  not refuse. It cannot tell, and refuses, when a tool's device, a device-less tool's fds or a supervisor's job cannot
-  be read, a supervisor's tool names no device, or a device's USB serial cannot be read while the board is not seen
-  at another port (it is one USB device), or the scan does not finish in `DUT_SCAN_BOUND` s. It scans every uid's
+  it launches after its caller's hello, so a caller killed before then leaves it about to; a confined tool counts
+  through its `setpriv` too, in a job or before the exec. A tool on a node gone, of no USB device or of one with no or
+  another serial is not the board's, so another project's tools on a shared host do not refuse. It cannot tell, and
+  refuses, when a tool's device, a device-less tool's fds or a supervisor's job cannot be read, a supervisor's tool
+  names no device, or a device's USB serial cannot be read while the board is not seen at another port (it is one USB
+  device), or the scan does not finish in `DUT_SCAN_BOUND` s. It scans every uid's
   processes, not only its own: the farm's runner and the admin's manual session share the board as different uids,
   so another uid's tool whose device, cwd or fds cannot be read refuses rather than being skipped. The check is
   a limited snapshot (its docstring): a GDB client attached to a server, a tool whose device node was reused by
@@ -269,6 +310,12 @@ retries a fail once per `hil` Caller rules.
   `ProbeCheckInconclusive` says what the check could not read.
 - A J-Link that no longer connects: agentrc's `usb-kernel-recover` rungs, then the registry's `flasher_recover`
   (openocd `nrf52.cfg`). An APPROTECT recover is never automatic.
+- A locked debug port: firmware can write UICR.APPROTECT, and from the next reset access port protection blocks the
+  debugger from every CPU register and memory address (nRF52840 PS v1.7 4.8.2), so `install` and `restore` cannot
+  reach the CPU and exit 4. The board goes to the human: a CTRL-AP ERASEALL, which erases flash, UICR and RAM, reopens
+  the port (no command for it is demonstrated on the rig yet), then a passing `restore` of a build of this repository.
+  With the watchdog enabled that erase can fail and is tried again; with a watchdog timeout under 1 ms the loss may be
+  permanent (errata [176]).
 - A UF2 drive that never enumerates after a passing `install`: check the DK's nRF USB cable (J3) and the hub port;
   `usb-kernel-recover`.
 

@@ -61,7 +61,7 @@ RULES = (
   (r'^\.claude/skills/build/scripts/', 'contract-build', 'contract tests, the representatives and every roster board'),
   (r'^(\.claude/skills/hil-contract/scripts/|test/hil/)', 'contract-hil',
    'contract tests, the representatives and every roster board'),
-  (r'^\.github/workflows/hil\.yml$', 'contract-hil', 'contract tests, the representatives and every roster board'),
+  (r'^\.github/workflows/hil(_comment)?\.yml$', 'contract-hil', 'contract tests, the representatives and every roster board'),
   (r'^(\.claude/test/|\.pre-commit-config\.yaml$)', 'tests', 'contract tests'),
   (r'^\.github/workflows/githubci\.yml$', 'ci', 'contract tests and the mandated boards'),
   (r'^Makefile$', 'make', 'contract tests and a build of the mandated boards through the Makefile wrapper'),

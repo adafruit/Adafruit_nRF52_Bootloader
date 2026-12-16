@@ -4,20 +4,25 @@
 as Markdown, and the check that this run is still the newest for the PR's head before it is posted.
 
   hil_comment.py render --reports DIR --selection PATH --head SHA --tested SHA --run-url URL --run-id N --attempt N
-                        --out FILE
+                        --out FILE [--fork-build-url URL --roster PATH [--changed PATH]]
   hil_comment.py fresh --repo R --pr N --head SHA --run-id N --attempt N
+  hil_comment.py fork-plan --selection PATH --roster PATH
 
 `--reports` is the rig job's run root, one `<board>/<profile>/run-*/` per battery: each board's newest report of each
 profile (hil_run_report.PROFILE_STEPS) is read through agentrc's report core and judged by its shared run rules, so an
 aborted run, a caveat or an unreadable newest report is never a pass and never falls back to an older one. A board or
 profile without a run, or a missing or unreadable `--selection`, renders as such, never as a pass or as no affected
 boards.
+`--fork-build-url`: the PR is a fork's, built by the run at URL and tested by run N with this checkout's harness, the
+commit `--tested`, and `--roster`; `--changed` lists the PR's files, one per line. `fork-plan` writes `boards=`, the
+commissioned boards of this roster that a fork's selection names, to $GITHUB_OUTPUT.
 `fresh` exits 0 when the run is the newest attempt of the PR's newest HIL run for its current head, 1 when it is
 stale (the reason on stdout), 2 when the API cannot tell. `render` loads the report core through agentrc.py (in CI
 the pin, after `agentrc.py fetch`).
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +36,12 @@ PROFILES = run_report.PROFILE_STEPS
 VERDICT = {'pass': '✅ passed', 'fail': '❌ failed', 'blocker': '⛔ blocked', 'not-run': '⚪ not run'}
 LEGEND = '✅ passed · ❌ failed · blank not run · cleanup: the candidate reinstalled and a benign app proven running'
 RUN_NAME = 'HIL PR #{}'   # hil.yml's run-name: a run's pull_requests lists every PR on its head, not the one it is for
+
+# the default branch's, whatever a fork's PR changes in them: what runs on the rig, and the sources it takes a board's
+# facts from (hil_test.facts)
+HARNESS = ('.claude/skills/hil-contract/scripts/', '.claude/skills/build/scripts/', '.github/workflows/hil',
+           'test/hil/')
+FACTS = ('CMakeLists.txt', 'linker/', 'lib/nrfx', 'lib/softdevice/', 'src/boards/')
 
 
 def literal(v, table=False):
@@ -89,19 +100,39 @@ def uncovered(selection, report=None):
   return ['Not covered on this rig:', *(f'- {literal(u)}' for u in items), ''] if items else []
 
 
+def fork_note(harness, changed):
+  """What a fork's report says of the harness: whose it was, and what of the PR's changes (`changed`, None: not known)
+  it did not take."""
+  lines = [f'From a fork: its firmware, tested with the default branch\'s harness (`{harness[:7]}`).']
+  if changed is None:
+    lines += ['', '⚠️ Whether this pull request changes that harness could not be read.']
+  for paths, what in ((HARNESS, 'Changed by this pull request, not exercised on the rig'),
+                      (FACTS, 'Changed by this pull request, the battery expects the default branch\'s')):
+    own = [f for f in changed or () if f.startswith(paths)]
+    if own:
+      more = f' and {len(own) - 5} more' if len(own) > 5 else ''
+      lines += ['', f'⚠️ {what}: {", ".join(map(literal, own[:5]))}{more}.']
+  return [*lines, '']
+
+
 def render(results, selection, meta):
   """The comment body. `results` maps (board, profile) to board_result()'s; `selection` is the parsed file or None;
-  `meta` is {head, tested, runUrl, runId, attempt}."""
+  `meta` is {head, tested, runUrl, runId, attempt}, for a fork's PR also {forkBuildUrl, changed}."""
+  fork = meta.get('forkBuildUrl')
+  built = f'[build]({fork})' if fork else f'tested `{meta["tested"][:7]}`'
   lines = [TITLE, '', '### ci.json (ci.lan)', '',
-           f'_PR head `{meta["head"][:7]}` · tested `{meta["tested"][:7]}` · '
+           f'_PR head `{meta["head"][:7]}` · {built} · '
            f'[run {meta["runId"]}, attempt {meta["attempt"]}]({meta["runUrl"]})_', '']
+  if fork:
+    lines += fork_note(meta['tested'], meta['changed'])
   boards = None if selection is None else selection.get('boards') or []
   if boards is None:
     lines += ['_Selection unavailable._', '']
   elif not boards:
     return finish(lines + ['_No affected boards on this rig; no HIL run for this push._', ''] + uncovered(selection))
   else:
-    lines += ['_Every roster board: the HIL contract or the roster changed._' if selection.get('full')
+    lines += ['_The boards the fork\'s run selected._' if fork   # its own claim of what its change reaches
+              else '_Every roster board: the HIL contract or the roster changed._' if selection.get('full')
               else '_Boards the change reaches._', '']
     for board in boards:
       for profile in PROFILES:
@@ -151,7 +182,17 @@ def read_selection(path):
     sel = json.loads(Path(path).read_text(encoding='utf-8'))
   except (OSError, ValueError):
     return None
-  return sel if isinstance(sel, dict) and isinstance(sel.get('boards'), list) else None
+  # a fork's is untrusted: anything but its shape is no selection
+  ok = isinstance(sel, dict) and all(isinstance(sel.get(k), list) and all(isinstance(v, str) for v in sel[k])
+                                     for k in ('boards', 'uncovered'))
+  return sel if ok else None
+
+
+def fork_plan(selection, roster):
+  """The commissioned boards of `roster` that the fork's `selection` (read_selection's) names."""
+  named = (selection or {}).get('boards') or []
+  entries = json.loads(Path(roster).read_text(encoding='utf-8'))['boards']
+  return [b['name'] for b in entries if b['name'] in named and (b.get('nrf52') or {}).get('reentry')]
 
 
 def main(argv=None):
@@ -167,6 +208,12 @@ def main(argv=None):
   r.add_argument('--run-id', required=True)
   r.add_argument('--attempt', required=True)
   r.add_argument('--out', required=True)
+  r.add_argument('--fork-build-url', help="a fork's PR: the run that built it")
+  r.add_argument('--roster', help="a fork's PR: the roster it was tested with")
+  r.add_argument('--changed', type=Path, help="the fork PR's files, one per line")
+  p = sub.add_parser('fork-plan', help="the rig job's boards for a fork's PR")
+  p.add_argument('--selection', required=True)
+  p.add_argument('--roster', required=True)
   f = sub.add_parser('fresh', help='exit 0 when this run may post, 1 stale, 2 API error')
   f.add_argument('--repo', required=True)
   f.add_argument('--pr', required=True)
@@ -174,14 +221,27 @@ def main(argv=None):
   f.add_argument('--run-id', required=True)
   f.add_argument('--attempt', required=True)
   args = ap.parse_args(argv)
+  if args.cmd == 'render' and bool(args.fork_build_url) != bool(args.roster):
+    ap.error('--fork-build-url and --roster go together')
+  if args.cmd == 'fork-plan':
+    boards = ' '.join(fork_plan(read_selection(args.selection), args.roster))
+    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+      out.write(f'boards={boards}\n')
+    print('boards:', boards or 'none')
+    return 0
   if args.cmd == 'render':
     meta = {'head': args.head, 'tested': args.tested, 'runUrl': args.run_url, 'runId': args.run_id,
             'attempt': args.attempt}
+    if args.fork_build_url:
+      meta.update(forkBuildUrl=args.fork_build_url,
+                  changed=args.changed.read_text(encoding='utf-8').splitlines() if args.changed else None)
     import agentrc
     core = agentrc.load_file('skills/hil/scripts/hil_report_core.py')
     selection = read_selection(args.selection)
-    results = {(b, p): board_result(core, args.reports, b, p) for b in (selection or {}).get('boards') or []
-               for p in PROFILES}
+    if args.fork_build_url and selection:   # its names become paths under --reports
+      selection['boards'] = fork_plan(selection, args.roster)
+    boards = (selection or {}).get('boards') or []
+    results = {(b, p): board_result(core, args.reports, b, p) for b in boards for p in PROFILES}
     Path(args.out).write_text(render(results, selection, meta), encoding='utf-8')
     return 0
   try:

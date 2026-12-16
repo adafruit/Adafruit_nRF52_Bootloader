@@ -5,7 +5,8 @@ run-name: "${{ github.event.pull_request && format('HIL PR #{0}', github.event.p
 # The battery on the ci.lan rig (.claude/skills/hil-contract/SKILL.md, roster test/hil/ci.json) for the commissioned
 # boards a pull request's change reaches. A hosted runner builds each board's HIL record with CI's toolchain; the rig
 # has no toolchain and admits the record against its own checkout, roster and agentrc pin. A pull request from a fork
-# never reaches the rig. A dispatch runs named boards, with fail_at for the contract's acceptance only.
+# is only built here: hil_comment.yml tests its firmware with the default branch's harness. A dispatch runs named
+# boards, with fail_at for the contract's acceptance only.
 on:
   pull_request:
   workflow_dispatch:
@@ -20,7 +21,7 @@ on:
 
 # never cancelled: a battery killed mid-run leaves the board unrestored and its cleanup failed, so a newer push waits
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -29,7 +30,6 @@ permissions:
 jobs:
   select:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
       boards: ${{ steps.select.outputs.boards }}
     steps:
@@ -151,10 +151,12 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # a board whose record admission refuses is not-run with its reason (exit 2)
+  # a board whose record admission refuses is not-run with its reason (exit 2); never a fork's: it runs this checkout
   hil-run:
     needs: [select, hil-build]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' }}
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [ self-hosted, Linux, X64, nrf52-bootloader ]
     # a profile's battery takes up to ~6 min (the contract, Execution); the DK is shared with tinyusb and the Arduino
     # HILs, so each run may wait up to 30 min for it

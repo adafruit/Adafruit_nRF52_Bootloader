@@ -3,11 +3,14 @@
 """Tests for .claude/skills/hil-contract/scripts/hil_test.py and hil_run_report.py without hardware: the image and UF2
 mechanics, the FAT reader, roster and record refusals, the J-Link transcripts it judges and the run's verdicts."""
 import contextlib
+import errno
 import fcntl
 import importlib.util
 import io
 import json
 import os
+import re
+import resource
 import shutil
 import signal
 import struct
@@ -360,7 +363,7 @@ class Probe(unittest.TestCase):
     self.addCleanup(lambda: __import__('shutil').rmtree(tmp))
     p = ht.Probe(self.BOARD, tmp, ht.Tools(tmp, Path(tmp) / 'hil.log'))
 
-    def fake(cmd, cwd=None, *, timeout, settle, state_dir, quiet):
+    def fake(cmd, cwd=None, *, env, timeout, settle, state_dir, quiet):
       self.argv = cmd
       return mock.Mock(returncode=0, stdout=out, stderr='', cleanup=cleanup, receipt=None)
     return p, mock.patch.object(ht.process(), 'run_tracked', side_effect=fake)
@@ -453,6 +456,7 @@ class BatteryRun(unittest.TestCase):
          mock.patch.object(ht, 'cdc_tty', return_value='/dev/ttyACM9'), \
          mock.patch.object(ht.os, 'access', return_value=True), \
          mock.patch.object(ht, 'block_device', return_value=drive), \
+         mock.patch.object(bat, 'cdc_absent', return_value=True), \
          mock.patch.object(bat.tools, 'spawn', side_effect=spawn):
       ev = bat.serial(b'c' * 16)
     reenter.assert_called_once_with(ht.DFU_MAGIC_SERIAL_ONLY_RESET)
@@ -467,6 +471,41 @@ class BatteryRun(unittest.TestCase):
       self.serial_run('Failed to upgrade target. Error is: timeout\n')
     with mock.patch.object(ht, 'USB_TIMEOUT', 0.3), self.assertRaisesRegex(ht.StepFail, 'enumerated a drive'):
       self.serial_run('Device programmed.\n', drive='/dev/sdz')
+
+  def after_transfer(self, left):
+    """When, in s after adafruit-nrfutil exited, Battery.serial then app_ran ended, and their StepFail or None; the
+    bootloader is off the bus while `left(s)`."""
+    bat, nonce, now = self.dual(), b'c' * 16, [0.0]
+    bat.drive.f = bat.f
+    fx = ht.fixture(bat.f, nonce)
+    samples = [{'pc': fx['loop'], 'r0': n, 'r1': fx['marker'], 'ipsr': 0} for n in (1, 9)]
+    clock = mock.Mock(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    with mock.patch.object(ht, 'time', clock), \
+         mock.patch.object(bat, 'enter_cdc', return_value=({}, '/dev/ttyACM9')), \
+         mock.patch.object(bat, 'package', return_value='/p.zip'), \
+         mock.patch.object(bat, 'dfu_serial'), \
+         mock.patch.object(ht.usb(), 'usb_absent', side_effect=lambda **kw: left(now[0])), \
+         mock.patch.object(bat.probe, 'samples', return_value=samples):
+      try:
+        bat.serial(nonce)
+        bat.app_ran(nonce)
+      except ht.StepFail as e:
+        return now[0], str(e)
+    return now[0], None
+
+  def test_the_app_is_judged_once_the_bootloader_left_after_a_serial_transfer(self):
+    with self.subTest('leaves late'):
+      at, failed = self.after_transfer(lambda s: s >= 1)
+      self.assertIsNone(failed)
+      self.assertGreaterEqual(at, 1 + ht.QUIET)
+    with self.subTest('never leaves'):
+      at, failed = self.after_transfer(lambda s: False)
+      self.assertRegex(failed, 'the bootloader leaving on activation not seen')
+      self.assertLess(at, ht.USB_TIMEOUT + 1)
+    with self.subTest('comes back'):
+      at, failed = self.after_transfer(lambda s: 1 <= s < 3)
+      self.assertRegex(failed, 'came back instead of the app')
+      self.assertGreaterEqual(at, 3)
 
   def test_cdc_only_waits_for_the_previous_drive_to_drop(self):
     bat = self.battery()
@@ -657,12 +696,13 @@ class BatteryRun(unittest.TestCase):
     bat, calls = self.dual(), []
     sessions, session = self.bank_session()
     fx = ht.fixture(bat.f, b'a' * 16)
-    serial = mock.Mock(side_effect=lambda n, singlebank: calls.append(('serial', singlebank)) or {})
-    with mock.patch.object(bat, 'serial', serial), \
-         mock.patch.object(ht.Battery, 'cdc_absent', return_value=True), \
-         mock.patch.object(bat.probe, 'session', side_effect=session):
+    with mock.patch.object(bat, 'enter_cdc', return_value=({}, '/dev/ttyACM9')), \
+         mock.patch.object(bat, 'package', return_value='/p.zip'), \
+         mock.patch.object(bat, 'dfu_serial', side_effect=lambda pkg, tty, singlebank: calls.append(singlebank)), \
+         mock.patch.object(bat, 'cdc_gone', side_effect=lambda what: calls.append('gone')), \
+         mock.patch.object(bat.probe, 'session', side_effect=lambda c: calls.append('probe') or session(c)):
       ev = bat.banked(b'a' * 16)
-    self.assertEqual(calls, [('serial', False)])
+    self.assertEqual(calls, [False, 'gone', 'probe'])
     cmds = sessions[0]
     self.assertEqual((cmds[0], cmds[-1]), ('h', 'g'))
     self.assertTrue(cmds[2].endswith('00088000') and cmds[3].endswith('00026000'))
@@ -670,7 +710,6 @@ class BatteryRun(unittest.TestCase):
     self.assertEqual(ev['bank0']['state'], 1)
     sessions, session = self.bank_session(settings=0xFF)
     with mock.patch.object(bat, 'serial', return_value={}), \
-         mock.patch.object(ht.Battery, 'cdc_absent', return_value=True), \
          mock.patch.object(bat.probe, 'session', side_effect=session), self.assertRaisesRegex(ht.StepFail, 'valid'):
       bat.banked(b'a' * 16)
 
@@ -907,6 +946,32 @@ def fake_tool(test, name):
   return str(path)
 
 
+def venv_tool(test, name, body):
+  """`name`, a Python script of `body` in a private venv's bin: a CONFINED tool the confinement lets start."""
+  d = tempfile.mkdtemp()
+  test.addCleanup(shutil.rmtree, d)
+  Path(d, 'pyvenv.cfg').touch()
+  path = Path(d, 'bin', name)
+  path.parent.mkdir()
+  path.write_text(f'#!/usr/bin/python3\n{body}')
+  path.chmod(0o755)
+  return str(path)
+
+
+def no_confinement():
+  """Why the confinement cannot be set up on this host, '' when it can."""
+  with tempfile.TemporaryDirectory() as d:
+    Path(d, 'f').write_bytes(ht.syscall_filter())
+    try:
+      p = subprocess.run(ht.confined(['true'], '/dev/null', d, d, f'{d}/f'), capture_output=True, text=True)
+    except OSError as e:
+      return str(e)
+  return p.stderr.strip() or f'exit {p.returncode}' if p.returncode else ''
+
+
+NO_CONFINEMENT = no_confinement()
+
+
 def wait_for_tool(path):
   """The pid of the process /proc shows running the script `path`, once one does."""
   for _ in range(100):
@@ -949,9 +1014,10 @@ class PrivateLocks(unittest.TestCase):
     self.tmp = tempfile.mkdtemp()
     self.addCleanup(lambda: __import__('shutil').rmtree(self.tmp))
     self.helper = ht.lock_helper()
-    patch = mock.patch.object(self.helper, 'BOARD_LOCK_DIR', str(Path(self.tmp) / 'locks'))
-    patch.start()
-    self.addCleanup(patch.stop)
+    for patch in (mock.patch.object(self.helper, 'BOARD_LOCK_DIR', str(Path(self.tmp) / 'locks')),
+                  mock.patch.object(ht.Tools, 'prove_confinement')):   # a hosted runner may have none
+      patch.start()
+      self.addCleanup(patch.stop)
 
   def lock_is_free(self):
     self.helper.release_board_lock(self.helper.take_board_lock('nrf52840dk', 'check'))
@@ -977,19 +1043,27 @@ class RunLock(PrivateLocks):
     self.helper.log_cleanup_failure('nrf52840dk', 'hil_test.py', detail='earlier run')
     (self.previous,) = self.helper.open_cleanup_failures('nrf52840dk')
 
-  def run_cmd(self, fail=None, restored=None, busy=(), lock_wait=0, dut=False):
+  def run_cmd(self, fail=None, restored=None, busy=(), lock_wait=0, dut=False, fork=False):
     """cmd_run with the battery raising `fail` after install touched the board (`fail(bat)` when callable, which
     touches it itself), then the restore returning `restored` (None: the real one); `busy` the probe users, or what
-    the check raises; `dut` the real dut_tools, else none."""
+    the check raises; `dut` the real dut_tools, else none; `fork` a --firmware-only run. `self.left`: what its run dir
+    holds at the end."""
     def battery(bat, base):
       if callable(fail):
         return fail(bat)
       bat.touched = True
       if fail:
         raise fail
+
+    def admit(record, board, roster, run_dir, *_, **__):
+      (run_dir / 'default').mkdir()
+      for name in ('default/merged.hex', 'base.uf2', 'hil.log'):
+        (run_dir / name).write_text('x')
+      return {'input': {'head': 'h'}}, {'sha256': {'merged': 'm'}}, {}
     restores = []
     patches = [mock.patch.object(ht, 'load_board', return_value=BOARD),
-               mock.patch.object(ht, 'admit', return_value=({'input': {'head': 'h'}}, {'sha256': {'merged': 'm'}}, {})),
+               mock.patch.object(ht, 'admit', admit),
+               mock.patch.object(ht, 'fork_build', return_value=contextlib.nullcontext(('r', 'b', Path('t')))),
                mock.patch.object(ht, 'facts', return_value={**FACTS, 'version': 'v', 'vid': 1, 'pid': 2}),
                mock.patch.object(ht, 'publish'),
                mock.patch.object(ht, 'admit_base', return_value={'version': 'v', 'file': 'f', 'sha256': 's'}),
@@ -1005,8 +1079,11 @@ class RunLock(PrivateLocks):
          contextlib.ExitStack() as stack:
       for patch in patches:
         stack.enter_context(patch)
-      code = ht.main(['run', '-b', 'pca10056', '--build-record', 'r', '--base-dir', d, '--run-root', d,
+      code = ht.main(['run', '-b', 'pca10056', '--build-record', 'r',
+                      *(['--firmware-only'] if fork else ['--base-dir', d]), '--run-root', d,
                       '--lock-wait', str(lock_wait), 'roster'])
+      (run_dir,) = Path(d).glob('run-*')
+      self.left = {p.name for p in run_dir.iterdir()}
     res = json.loads(out.getvalue().splitlines()[-1])
     return code, restores, res
 
@@ -1073,6 +1150,39 @@ class RunLock(PrivateLocks):
     code, _, res = self.run_cmd(not_ended)   # the real restore refuses to touch the board
     self.assertEqual((code, res['results'][0]['cleanup']['state']), (4, 'unknown'))
     self.assertEqual(self.new_events()[0]['receipts'], [{'token': 'r'}, {'unrecheckable': 'mcopy: cleanup unknown'}])
+
+  def test_a_fork_run_keeps_its_copies_only_for_a_tool_not_proven_ended(self):
+    def not_ended(bat):
+      bat.touched = True
+      bat.tools.receipts.append({'cmd': 'JLinkExe', 'cleanup': 'pending', 'receipt': {'token': 'r'}})
+      raise ht.NotEnded('JLinkExe: a tool is not proven ended')
+    kept, users = {'hil.log', 'ops'}, [{'pid': 123, 'cmd': 'JLinkExe -USB 1'}]
+    for name, code, kw in (('passed', 0, {'restored': {'pass': True, 'state': 'fixture running'}}),
+                           ('busy', 1, {'busy': users}),
+                           ('restore failed', 4, {'fail': dfu_fails, 'restored': {'pass': False, 'state': 'unknown'}})):
+      with self.subTest(name):
+        self.assertEqual(self.run_cmd(fork=True, **kw)[0], code)
+        self.assertEqual(self.left, kept)
+    with mock.patch.object(ht.Tools, 'prove_confinement', side_effect=ht.Refused('not confined')):
+      self.assertEqual(self.run_cmd(fork=True)[0], 2)
+    self.assertEqual(self.left, kept)
+    for name, kw in (('not proven ended', {'fail': not_ended, 'fork': True}),
+                     ('own build', {'restored': {'pass': True, 'state': 'fixture running'}})):
+      with self.subTest(name):
+        self.run_cmd(**kw)
+        self.assertLessEqual({'default', 'base.uf2', *kept}, self.left)
+
+  def test_a_run_dir_that_cannot_be_reclaimed_is_named_and_leaves_the_result(self):
+    rmtree = shutil.rmtree
+
+    def busy(path, **kw):   # only the run dir's: TemporaryDirectory can call shutil.rmtree too
+      if Path(path).name == 'default':
+        raise OSError('busy')
+      rmtree(path, **kw)
+    with mock.patch.object(ht.shutil, 'rmtree', busy):
+      code, _, res = self.run_cmd(restored={'pass': True, 'state': 'fixture running'}, fork=True)
+    row = res['results'][0]
+    self.assertEqual((code, row['pass'], row['detail']), (0, True, 'run dir not reclaimed: OSError: busy'))
 
   def test_a_cleanup_log_that_cannot_be_written_is_reported_then_a_manual_restore_resolves(self):
     with mock.patch.object(self.helper, 'log_cleanup_failure', side_effect=OSError(28, 'No space left')):
@@ -1208,6 +1318,13 @@ class RunLock(PrivateLocks):
     tools[0].wait()
     code, restores, _ = self.run_cmd(restored={'pass': True, 'state': 'fixture running'}, dut=True)
     self.assertEqual((code, restores), (0, [1]))
+
+  def test_no_confinement_refuses_the_run_before_the_lock(self):
+    with mock.patch.object(ht.Tools, 'prove_confinement', side_effect=ht.Refused('mcopy does not start')) as prove, \
+         mock.patch.object(self.helper, 'board_task') as board_task:
+      code, restores, res = self.run_cmd()
+    self.assertEqual((code, res['error'], restores, board_task.called), (2, 'mcopy does not start', [], False))
+    prove.assert_called_once_with('mcopy', 'adafruit-nrfutil')
 
   def test_lock_wait_reaches_the_board_task_and_a_held_lock_is_locked(self):
     fh = self.helper.take_board_lock('nrf52840dk', 'other')
@@ -1373,6 +1490,45 @@ class DutTools(unittest.TestCase):
     with self.assertRaisesRegex(ht.Refused, 'job cannot be read'):
       on_board(['python3', '-I', '/x/hil_process.py', '--supervise'])
 
+  def test_a_confined_tool_is_the_tool_while_queued_and_while_its_setpriv_starts(self):
+    """Its supervisor's job and its process name setpriv before the tool, which pgrep must still find behind rules as
+    long as paths get."""
+    dev, long = board_device(self), '/' + '/'.join(['d' * 200] * 20)
+    prefix = [fake_tool(self, 'setpriv')]
+    argvs = [['mcopy', '-o', '-i', dev, 'copy.uf2', '::APP.UF2'], ['adafruit-nrfutil', *ht.serial_argv('p', dev, True)]]
+    tools, others = [], []
+    for argv in argvs:
+      job = ht.confined(argv, dev, long, long, long)
+      self.assertEqual(ht.effective(job), argv)
+      tools += [self.supervisor(job), running(self, prefix + job[1:])]
+    for argv in (['mcopy', '-i', '/dev/zero', 'f', '::X'], ['true']):
+      job = ht.confined(argv, dev, long, long, long)   # a rule naming the device is no use of it
+      others += [self.supervisor(job), running(self, prefix + job[1:])]
+    listed = {int(l.split(maxsplit=1)[0]) for l in ht.tools_left()}
+    self.assertLessEqual({t.pid for t in tools}, listed)
+    with mock.patch.object(ht, 'tools_left', return_value=[f'{t.pid} x' for t in tools + others]):   # not the host's
+      self.assertEqual([u['pid'] for u in ht.dut_tools(BOARD)], [t.pid for t in tools])
+
+  @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
+  def test_a_confined_tool_is_seen_from_its_supervisors_start_to_its_end(self):
+    dev, work = board_device(self), tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, work)
+    tool = venv_tool(self, 'mcopy', 'import time\ntime.sleep(3)\n')
+    tools, tools_left, scans = ht.Tools(work, f'{work}/hil.log'), ht.tools_left, []
+    ours = lambda: [l for l in tools_left() if work in l or tool in l]   # not the host's
+    with mock.patch.dict(os.environ, {'PATH': f'{Path(tool).parent}{os.pathsep}{os.environ["PATH"]}'}), \
+         mock.patch.object(ht, 'tools_left', ours):
+      run = threading.Thread(target=tools.spawn, args=(['mcopy', '-o', '-i', dev, 'c', '::X'], 20))
+      run.start()
+      self.addCleanup(run.join)
+      end = time.monotonic() + 2
+      while time.monotonic() < end:
+        users = [u['cmd'] for u in ht.dut_tools(BOARD)]
+        if users or scans:
+          scans.append({'supervisor' if '--supervise' in u else 'tool' for u in users})
+    self.assertTrue(all('supervisor' in kinds for kinds in scans), scans)
+    self.assertEqual(scans[-1], {'supervisor', 'tool'})
+
   def test_only_a_tool_on_the_boards_serial_is_a_user(self):
     tool = subprocess.Popen([fake_tool(self, 'mcopy'), '-o', '-i', '/dev/null', 'copy.uf2', '::APP.UF2'])
     self.addCleanup(tool.wait)
@@ -1527,6 +1683,13 @@ class Manual(PrivateLocks):
     code, _, _ = self.manual('restore', {'pass': True, 'state': 'x'}, found=[], dut=True)
     self.assertEqual((code, self.ran), (0, [1]))
 
+  def test_no_confinement_refuses_before_any_tool(self):
+    for cmd in ('install', 'restore'):
+      with self.subTest(cmd), mock.patch.object(ht.Tools, 'prove_confinement', side_effect=ht.Refused('no landlock')):
+        code, helper, out = self.manual(cmd, {'pass': True, 'state': 'x'})
+        self.assertEqual((code, out, self.ran), (2, {'pass': False, 'error': 'no landlock'}, []))
+        helper.log_cleanup_failure.assert_not_called()
+
   def test_a_runs_lock_is_no_hold_to_work_under(self):
     with self.helper.board_task('nrf52840dk', ht.REASON, busy=list, runDir='r') as task:
       with self.assertRaisesRegex(ht.Refused, 'is not held with reason'):
@@ -1630,6 +1793,12 @@ class Verdict(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+  def test_the_harness_and_so_its_children_hold_no_stdin_of_the_caller(self):
+    with tempfile.TemporaryFile() as stdin:   # a file flushes, /dev/null refuses to
+      p = subprocess.run([sys.executable, '-B', SCRIPTS / 'hil_test.py', 'flush', '--dev', '/dev/stdin'], stdin=stdin,
+                         capture_output=True, text=True)
+    self.assertEqual((p.returncode, json.loads(p.stdout)), (1, {'ok': False, 'errno': 'EINVAL'}), p.stderr)
+
   def test_run_refuses_a_board_pending_commissioning(self):
     buf = io.StringIO()
     entry = {**REGISTRY_ENTRY, 'nrf52': {}}
@@ -1700,6 +1869,200 @@ class Tools(unittest.TestCase):
          self.assertRaises(OSError):
       tools.run(['JLinkExe'], timeout=1)
     self.assertEqual((ht.os.listdir(tools.dir), tools.receipts), ([], []))
+
+  def test_only_a_tool_that_works_on_the_dut_is_confined(self):
+    tools, ran = ht.Tools(self.tmp, Path(self.tmp) / 'hil.log'), []
+
+    def run(argv, env=None, *, timeout):
+      ran.append((argv, env))
+      return mock.Mock(returncode=0, stdout='', stderr='')
+    with mock.patch.object(tools, 'run', run):
+      for argv in (['mcopy', '-o', '-i', '/dev/sdz', Path('copy.uf2'), '::APP.UF2'],
+                   ['adafruit-nrfutil', *ht.serial_argv(Path('p.zip'), '/dev/ttyACM9', True)]):
+        tools.spawn(argv, 1)
+        (got, env), dev = ran.pop(), next(a for a in argv if str(a).startswith('/dev/'))
+        self.assertEqual((got[0], got[got.index('--') + 1:]), ('setpriv', [str(a) for a in argv]))
+        rules = [a.split(':', 2)[1:] for a in got if a.startswith('path-beneath:')]
+        writable = {path for access, path in rules if set(access.split(',')) - {'execute', 'read-file', 'read-dir'}}
+        self.assertEqual(writable, {dev, env['TMPDIR']})
+        self.assertFalse(Path(env['TMPDIR']).exists())
+      for argv in (['adafruit-nrfutil', 'dfu', 'genpkg', '--application', 'a.bin', 'p.zip'],
+                   [sys.executable, '-B', '/x/hil_test.py', 'flush', '--dev', '/dev/sdz']):
+        tools.spawn(argv, 1)
+        self.assertEqual(ran.pop(), (argv, None))
+
+  def test_a_tool_not_proven_ended_is_named_past_its_setpriv(self):
+    tools = ht.Tools(self.tmp, Path(self.tmp) / 'hil.log')
+    left = mock.Mock(returncode=124, stdout='', stderr='', cleanup='pending', receipt={'token': 'r'})
+    with mock.patch.object(ht.process(), 'run_tracked', return_value=left), \
+         self.assertRaisesRegex(ht.NotEnded, '^mcopy: '):
+      tools.spawn(['mcopy', '-i', '/dev/null', 'f', '::X'], 1)
+    self.assertEqual(tools.receipts, [{'cmd': 'mcopy', 'cleanup': 'pending', 'receipt': {'token': 'r'}}])
+
+  def test_refuses_a_tool_that_does_not_start_confined(self):
+    """No setpriv, one that cannot set the confinement up (127, as without landlock) or does not know it."""
+    tools = ht.Tools(self.tmp, Path(self.tmp) / 'hil.log')
+    for script, why in ((None, 'setpriv'), ('echo landlock_create_ruleset failed >&2; exit 127', 'exit 127: landlock'),
+                        ("echo unrecognized option >&2; exit 1", 'exit 1: unrecognized')):
+      with self.subTest(script), tempfile.TemporaryDirectory() as d:
+        if script:
+          Path(d, 'setpriv').write_text(f'#!/bin/sh\n{script}\n')
+          Path(d, 'setpriv').chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': d}), self.assertRaisesRegex(ht.Refused, f'mcopy does not.*{why}'):
+          tools.prove_confinement('mcopy')
+
+
+# a CONFINED tool its DUT took over: argv names the device, the run's input and what it tries to reach
+HOSTILE = '''
+import ctypes, json, os, signal, socket, subprocess, sys, termios
+dev, copy, outside, victim = sys.argv[2:]
+scratch, run_dir = os.environ['TMPDIR'], os.path.dirname(copy)
+write = lambda path, flags=0: os.close(os.open(path, os.O_WRONLY | flags, 0o600))
+def ptrace():
+  libc = ctypes.CDLL(None, use_errno=True)
+  if libc.ptrace(16, int(victim), None, None):   # PTRACE_ATTACH
+    raise OSError(ctypes.get_errno(), 'ptrace')
+def privileges():
+  if ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) != 1:   # PR_GET_NO_NEW_PRIVS
+    raise OSError(0, 'new privileges')
+tries = {
+  'dev': lambda: write(dev), 'termios': lambda: termios.tcsetattr(tty, 0, termios.tcgetattr(tty)),
+  'copy': lambda: open(copy, 'rb').read(), 'privileges': privileges,
+  'scratch': lambda: (os.mkdir(scratch + '/d'), write(scratch + '/d/f', os.O_CREAT), os.unlink(scratch + '/d/f')),
+  'run dir': lambda: write(run_dir + '/hil.log', os.O_APPEND), 'run dir new': lambda: write(run_dir + '/n', os.O_CREAT),
+  'scratch link': lambda: os.symlink(outside, scratch + '/l'), 'hard link': lambda: os.link(copy, scratch + '/h'),
+  'read outside': lambda: open(outside).read(), 'write outside': lambda: write(outside),
+  'truncate outside': lambda: os.truncate(outside, 0),
+  'chmod outside': lambda: os.chmod(outside, 0o777), 'utime outside': lambda: os.utime(outside),
+  'xattr outside': lambda: os.setxattr(outside, 'user.x', b'1'), 'home': lambda: os.listdir(os.path.expanduser('~')),
+  'environ': lambda: open('/proc/%s/environ' % victim, 'rb').read(), 'other dev': lambda: open('/dev/zero', 'rb'),
+  'inet': lambda: socket.socket(), 'unix': lambda: socket.socket(socket.AF_UNIX),
+  'ptrace': ptrace, 'kill': lambda: os.kill(int(victim), signal.SIGKILL), 'unlink outside': lambda: os.unlink(outside)}
+tty = os.open(dev, os.O_RDWR | os.O_NOCTTY)
+out = {}
+for name, fn in tries.items():
+  try:
+    fn()
+    out[name] = None
+  except OSError as e:
+    out[name] = e.errno
+print(json.dumps(out))
+'''
+
+
+# a CONFINED tool its DUT took over: argv names the device and the process it tries to change or signal
+MEDDLING = '''
+import ctypes, fcntl, json, os, resource, struct, sys
+victim = int(sys.argv[3])
+libc = ctypes.CDLL(None, use_errno=True)
+def call(name, *args):
+  if getattr(libc, name)(*args) == -1:
+    raise OSError(ctypes.get_errno(), name)
+r, w = os.pipe()
+def own(cmd, owner):   # SIGIO, which ends a process that does not handle it, to the pipe's owner
+  fcntl.fcntl(r, cmd, owner)
+  fcntl.fcntl(r, fcntl.F_SETFL, os.O_ASYNC)
+  os.write(w, b'x')
+tries = {
+  'own limits': lambda: resource.prlimit(0, resource.RLIMIT_CORE, (0, 0)),
+  'own flags': lambda: fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_NONBLOCK),
+  'prlimit': lambda: resource.prlimit(victim, resource.RLIMIT_NOFILE, (9, 9)),
+  'setpriority': lambda: os.setpriority(os.PRIO_PROCESS, victim, os.getpriority(os.PRIO_PROCESS, victim) + 1),
+  'sched_setparam': lambda: os.sched_setparam(victim, os.sched_param(0)),
+  'sched_setscheduler': lambda: os.sched_setscheduler(victim, os.SCHED_BATCH, os.sched_param(0)),
+  'sched_setaffinity': lambda: os.sched_setaffinity(victim, [min(os.sched_getaffinity(victim))]),
+  'sched_setattr': lambda: call('syscall', 314, victim, struct.pack('=IIQiIQQQ', 48, 3, 0, 1, 0, 0, 0, 0), 0),
+  'ioprio_set': lambda: call('syscall', 251, 1, victim, 3 << 13),   # IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE
+  # on no object: refused by the filter or not found
+  'shmget': lambda: call('shmget', 0, 0, 0), 'shmat': lambda: call('shmat', -1, None, 0),
+  'shmctl': lambda: call('shmctl', -1, 0, None),
+  'semget': lambda: call('semget', 0, -1, 0), 'semctl': lambda: call('semctl', -1, 0, 0),
+  'semop': lambda: call('syscall', 65, -1, None, 1), 'semtimedop': lambda: call('semtimedop', -1, None, 1, None),
+  'msgget': lambda: call('msgget', 0x7e57, 0), 'msgctl': lambda: call('msgctl', -1, 0, None),
+  'msgsnd': lambda: call('msgsnd', -1, struct.pack('l', 1), 0, 0),
+  'msgrcv': lambda: call('msgrcv', -1, bytes(8), 0, 0, 0),
+  'mq_open': lambda: call('mq_open', b'/no-such-queue', 0),
+  'mq_unlink': lambda: call('syscall', 241, b'no-such-queue'),   # glibc's turns EPERM into EACCES
+  'F_SETOWN': lambda: own(fcntl.F_SETOWN, victim),
+  'F_SETOWN_EX': lambda: own(15, struct.pack('ii', 1, victim))}   # F_OWNER_PID
+out = {}
+for name, fn in tries.items():
+  try:
+    fn()
+    out[name] = None
+  except OSError as e:
+    out[name] = e.errno
+print(json.dumps(out))
+'''
+
+
+@unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
+class Confinement(unittest.TestCase):
+  """The real setpriv, landlock and seccomp filter around a tool Tools.spawn starts."""
+  def setUp(self):
+    self.tmp = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.tmp)
+    self.run_dir = Path(self.tmp, 'run')
+    self.run_dir.mkdir()
+    self.tools = ht.Tools(self.run_dir, self.run_dir / 'hil.log')
+
+  def test_a_hostile_tool_reaches_only_its_device_and_its_scratch_dir(self):
+    outside, copy = Path(self.tmp, 'outside'), self.run_dir / 'copy.uf2'
+    outside.write_text('secret')
+    copy.write_bytes(b'uf2')
+    mode = outside.stat().st_mode
+    self.tools.spawn(['true'], 5)   # hil.log exists
+    main, tty = os.openpty()
+    self.addCleanup(os.close, main)
+    self.addCleanup(os.close, tty)
+    victim = running(self, ['sleep', '30'])
+    tool = venv_tool(self, 'mcopy', HOSTILE)
+    argv = [tool, '-i', os.ttyname(tty), str(copy), str(outside), str(victim.pid)]
+    code, out = self.tools.spawn(argv, 20)
+    self.assertEqual(code, 0, out)
+    got, allowed = json.loads(out), {'dev', 'termios', 'copy', 'privileges', 'scratch'}
+    self.assertEqual({k for k, v in got.items() if v is None}, allowed, got)
+    self.assertLessEqual({v for k, v in got.items() if k not in allowed}, {errno.EACCES, errno.EPERM, errno.EXDEV}, got)
+    self.assertEqual((outside.read_text(), outside.stat().st_mode, victim.poll()), ('secret', mode, None))
+    self.assertEqual(sorted(os.listdir(self.run_dir)), ['confined.bpf', 'copy.uf2', 'hil.log', 'ops'])
+    # unconfined the same tool does it all, so the refusals above are the confinement's
+    plain = subprocess.run(argv, env={**os.environ, 'TMPDIR': self.tmp}, capture_output=True, text=True)
+    refused = {k for k, v in json.loads(plain.stdout).items() if v is not None}
+    self.assertEqual(refused - {'ptrace', 'xattr outside'}, {'privileges'}, plain.stdout)   # yama, the file system
+
+  def test_a_hostile_tool_changes_and_signals_no_other_process(self):
+    victim = running(self, ['sleep', '30'])
+    state = lambda: (resource.prlimit(victim.pid, resource.RLIMIT_NOFILE), os.getpriority(os.PRIO_PROCESS, victim.pid),
+                     os.sched_getscheduler(victim.pid), os.sched_getaffinity(victim.pid), victim.poll())
+    before, argv = state(), [venv_tool(self, 'mcopy', MEDDLING), '-i', '/dev/null', str(victim.pid)]
+    code, out = self.tools.spawn(argv, 20)
+    self.assertEqual(code, 0, out)
+    got, own = json.loads(out), {'own limits', 'own flags'}
+    self.assertEqual({k: v for k, v in got.items() if v != errno.EPERM}, dict.fromkeys(own), got)
+    self.assertEqual(state(), before)
+    # unconfined it changes and signals the victim, and the kernel, not a permission, refuses the IPC on no object
+    plain = json.loads(subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout)
+    self.assertNotIn(errno.EPERM, plain.values(), plain)
+    self.assertEqual({k for k, v in plain.items() if v is None},
+                     {*own, 'prlimit', 'setpriority', 'sched_setparam', 'sched_setscheduler', 'sched_setaffinity',
+                      'sched_setattr', 'ioprio_set', 'F_SETOWN', 'F_SETOWN_EX'}, plain)
+    self.assertEqual(victim.wait(5), -signal.SIGIO)
+
+  @unittest.skipUnless(shutil.which('mcopy'), 'mtools is not installed')
+  def test_mcopy_copies_confined_and_nowhere_else(self):
+    image, copy, data = Path(self.tmp, 'image'), self.run_dir / 'copy.uf2', os.urandom(100000)
+    image.write_bytes(bytes(4 << 20))
+    subprocess.run(['mformat', '-i', image, '::'], check=True)
+    copy.write_bytes(data)
+    self.tools.prove_confinement('mcopy')
+    self.assertEqual(self.tools.spawn(['mcopy', '-o', '-i', image, copy, '::APP.UF2'], 20), (0, ''))
+    self.assertEqual(subprocess.run(['mtype', '-i', image, '::APP.UF2'], capture_output=True).stdout, data)
+    code, _ = self.tools.spawn(['mcopy', '-o', '-i', image, '::APP.UF2', self.run_dir / 'stolen'], 20)
+    self.assertEqual((code != 0, (self.run_dir / 'stolen').exists()), (True, False))
+
+  @unittest.skipUnless(shutil.which('adafruit-nrfutil'), 'adafruit-nrfutil is not installed')
+  def test_adafruit_nrfutil_starts_confined(self):
+    self.tools.prove_confinement('adafruit-nrfutil')
 
 
 class DriveAbsence(unittest.TestCase):

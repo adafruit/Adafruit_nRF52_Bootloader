@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT
 """The bootloader's HIL battery on one rig board (.claude/skills/hil-contract/SKILL.md). The last stdout line is JSON.
 
-  hil_test.py run -b BOARD --build-record REC --base-dir DIR [--profile P] [--run-root DIR] [--lock-wait S]
-                [--fail-at STEP] ROSTER
+  hil_test.py run -b BOARD --build-record REC (--base-dir DIR | --firmware-only) [--profile P] [--run-root DIR]
+                [--lock-wait S] [--fail-at STEP] ROSTER
   hil_test.py install -b BOARD --build-record REC --under-hold REASON ROSTER
   hil_test.py restore -b BOARD --build-record REC (--under-hold REASON | --recover-holder PID) ROSTER
   hil_test.py fat-read --dev DEV --file NAME [--offset N] [--length N]   (child: one bounded FAT read)
   hil_test.py flush --dev DEV                                             (child: fsync of the drive)
+
+`--firmware-only`: REC and its files are a fork's build, taken as data (SKILL.md Build, Fork), the self-update base too.
 
 Exit: 0 pass (and cleaned up), 1 a step failed or the board did not run, 2 refused before any hardware access,
 4 cleanup failed (run) or a command failed after touching the board (install, restore): a run's failure is logged in
@@ -27,6 +29,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -45,6 +48,7 @@ NVMC_READY, NVMC_CONFIG, NVMC_ERASEALL = 0x4001E400, 0x4001E504, 0x4001E50C
 CONFIG_REN, CONFIG_EEN = 0, 2
 GPREGRET = 0x4000051C
 DFU_MAGIC_UF2_RESET, DFU_MAGIC_SERIAL_ONLY_RESET = 0x57, 0x4E   # src/main.c
+FORK_ADMIT_TIMEOUT = 300     # s; hil_fork.py limits its own CPU time below it
 ADAFRUIT_DEVICE_TYPE = 0x0052   # src/dfu_init.c: every init packet's device type
 MBR_SIZE = 0x1000            # nrf_mbr.h
 PAGE = 0x1000                # nRF52840 flash: 256 pages of 4 kB (PS v1.7 4.2.2); src/flash_nrf5x.c buffers one page
@@ -57,7 +61,7 @@ UF2_MAGIC = (0x0A324655, 0x9E5D5157, 0x0AB16F30)
 UF2_FLAG_FAMILY = 0x2000
 JLINK_SPEED = 4000
 ERASEALL_WAIT_MS = 1000      # tERASEALL is at most 169 ms (PS v1.7 4.3.10); READY is read after it
-PROBE_TIMEOUT, INSTALL_TIMEOUT, NRFUTIL_TIMEOUT = 60, 180, 120
+PROBE_TIMEOUT, INSTALL_TIMEOUT, NRFUTIL_TIMEOUT, PREFLIGHT_TIMEOUT = 60, 180, 120, 30
 # a dual-bank serial transfer cut short: about 240 KiB, which adafruit-nrfutil needs ~6 s of erase wait (dfu
 # serial get_erase_wait_time) and ~16 s at the DK's ~15 KB/s to send; its bound ends it about a third in
 CUT_PAGES, CUT_AFTER = 60, 12
@@ -71,6 +75,22 @@ SETTLE = 1.0                 # s after a tool exits for its descendants to be pr
 SYS_DEV = '/sys/dev'          # {block,char}/MAJ:MIN: a device node's sysfs device
 # the DUT-side tools a run or manual command starts, each with the options naming its drive or tty
 DUT_TOOLS = {'mcopy': ('-i',), 'adafruit-nrfutil': ('-p', '--port'), 'hil_test.py': ('--dev',)}
+# those of them whose C or C extension code parses what the DUT serves: spawned confined (confined), each with arguments
+# that only show its usage, and what that says
+CONFINED = {'mcopy': (['-i', '/dev/null', '--version'], 'Mtools version'),
+            'adafruit-nrfutil': (['dfu', 'serial', '-p', '/dev/null', '--help'], 'Usage:')}
+CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # read beside /usr
+# x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
+# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object
+DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
+                   90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
+                   188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
+                   132, 235, 261, 280, 469,                   # utime, utimes, futimesat, utimensat, file_setattr
+                   62, 129, 200, 234, 297, 424,               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
+                   141, 142, 144, 203, 251, 314,              # setpriority, sched_set*, ioprio_set
+                   29, 30, 31, 64, 65, 66, 220,               # SysV shm*, sem*
+                   68, 69, 70, 71, 240, 241)                  # SysV msg*, mq_open, mq_unlink
+PRLIMIT64, FCNTL, FCNTL_OWNER = 302, 72, (8, 15)              # F_SETOWN, F_SETOWN_EX: whom O_ASYNC signals
 DUT_SCAN_BOUND = 20.0         # s for dut_tools' scan and pgrep: a cmdline read takes the target's mm lock, can block
 UICR_NRFFW = (0x10001014, 0x1000101C)   # NRFFW[0] bootloader address, NRFFW[1] MBR parameter page
 ARTIFACTS = {'elf', 'hex', 'hexMbr', 'map', 'merged', 'uf2Mbr', 'update', 'zip'}   # check_build.expected_artifacts
@@ -196,10 +216,31 @@ def git(*args):
     raise Refused(str(e))
 
 
-def admit(record_path, board, roster_path, workdir, profile='default'):
+@contextlib.contextmanager
+def fork_build(args):
+  """(record, base dir, tree) of the fork's build `args` names, as hil_fork.py admits it, a process of its own that a
+  hostile file can only end; Refused with its reason."""
+  with tempfile.TemporaryDirectory(prefix='hil-fork-') as tree:
+    why = 'no result'
+    try:
+      p = subprocess.run([sys.executable, str(HERE / 'hil_fork.py'), 'admit', '--build-record', args.build_record,
+                          '--board', args.board, '--profile', args.profile, '--roster', args.roster, '--out', tree],
+                         capture_output=True, text=True, timeout=FORK_ADMIT_TIMEOUT)
+      why = f'exit {p.returncode}'
+      got = json.loads(p.stdout.splitlines()[-1])
+      ok, why = p.returncode == 0 and got['pass'] is True, got.get('error') or why
+    except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
+      ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
+    if not ok:
+      raise Refused(f"fork's build refused: {why}"[:400])
+    yield Path(tree) / 'record.json', Path(tree) / 'cmake-build/hil-base', Path(tree)
+
+
+def admit(record_path, board, roster_path, workdir, profile='default', tree=None):
   """The build record's row for `board` in `profile` (check_build.hil_profiles), checked against this checkout, the
   roster and the agentrc loaded here, its artifacts copied into `workdir`/`profile` from bytes that hash as recorded.
-  Refused otherwise."""
+  Refused otherwise. `tree`: the record and its files are a fork's, admitted there (fork_build); what it was built from
+  is not this checkout, and its word for that would prove nothing."""
   try:
     rec = json.loads(Path(record_path).read_text())
   except (OSError, ValueError) as e:
@@ -209,8 +250,8 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
   if not rec.get('pass') or len(rows) != 1 or 'hilRecord' not in rec or 'sha256' not in rows[0]:
     raise Refused(f'{record_path}: not a passing HIL record of {board} in profile {profile} (check_build.py --board '
                   f'{board} --shared --hil-config {roster_path})')
-  row, inp = rows[0], rec.get('input')
-  if not isinstance(inp, dict):
+  row = rows[0]
+  if not isinstance(rec.get('input'), dict):
     raise Refused(f'{record_path}: no input record')
   try:
     want, key = build().hil_profiles()[profile], build().SIGNED_FW_TEST_KEY
@@ -227,6 +268,20 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
     raise Refused(f'{record_path}: not profile {profile}\'s configuration (defines {rec.get("defines")}, {wrong})')
   if set(row.get('artifacts') or {}) != ARTIFACTS or set(row.get('sha256') or {}) != ARTIFACTS:
     raise Refused(f'{record_path}: artifacts {sorted(row.get("artifacts") or {})} are not {sorted(ARTIFACTS)}')
+  if tree is None:
+    check_provenance(record_path, rec, roster_path)
+  copies, into = {}, Path(workdir) / profile
+  into.mkdir(exist_ok=True)
+  for name, rel in row['artifacts'].items():
+    src = (tree or ROOT) / rel
+    copies[name] = into / src.name
+    copy_pinned(src, copies[name], row['sha256'][name], f'{rel} does not hash as {record_path} records: rebuild')
+  return rec, row, copies
+
+
+def check_provenance(record_path, rec, roster_path):
+  """Refused unless `rec` was built from this checkout's clean HEAD and submodules, for this roster and agentrc."""
+  inp = rec['input']
   head, dirty = git('rev-parse', 'HEAD').strip(), bool(git('status', '--porcelain').strip())
   if inp.get('dirty') or inp.get('head') != head or dirty:
     raise Refused(f'{record_path} was built from {inp.get("head")} (dirty {inp.get("dirty")}); this checkout is '
@@ -246,13 +301,6 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
   bound = rec['hilRecord'].get('agentrc') or {}
   if (bound.get('commit'), bound.get('sha256')) != (here.get('commit'), here.get('sha256')):
     raise Refused(f'{record_path} binds agentrc {bound.get("commit")}, this run loads {here.get("commit")}: rebuild')
-  copies, into = {}, Path(workdir) / profile
-  into.mkdir(exist_ok=True)
-  for name, rel in row['artifacts'].items():
-    src = ROOT / rel
-    copies[name] = into / src.name
-    copy_pinned(src, copies[name], row['sha256'][name], f'{rel} does not hash as {record_path} records: rebuild')
-  return rec, row, copies
 
 
 def parse_hex(path):
@@ -343,15 +391,17 @@ def facts(board, row, copies, workdir):
   if len(versions) != int(drive):
     raise Refused(f'{copies["merged"].name}: expected {int(drive)} "UF2 Bootloader <version>" string, found '
                   f'{len(versions)}')
+  into = Path(workdir) / 'runs'   # apart from the artifacts, whose names a fork's record chooses
+  into.mkdir()
   for a, b in hex_runs:
-    (Path(workdir) / f'run-{a:08x}.bin').write_bytes(b)
+    (into / f'run-{a:08x}.bin').write_bytes(b)
   return {'mcu': mcu, 'family': APP_FAMILY[mcu], 'appStart': MBR_SIZE + int(sd_size, 0),
           'bank1': bank1, 'ramEnd': int(ram[1], 16) + int(ram[2], 16), 'vid': int(vid, 0), 'pid': int(pid, 0),
           'cdcPid': int(cdc_pid, 0),
           'boardId': board_id.strip('"'), 'version': versions.pop().decode() if drive else None, 'drive': drive,
           'softdevice': f'S{row["softdevice"]["name"][1:]} {row["softdevice"]["version"]}',
           'hex': str(copies['merged']), 'update': str(copies['update']), 'zip': str(copies['zip']),
-          'runs': [(a, str(Path(workdir) / f'run-{a:08x}.bin')) for a, _ in hex_runs]}
+          'runs': [(a, str(into / f'run-{a:08x}.bin')) for a, _ in hex_runs]}
 
 
 def has_drive(row):
@@ -529,20 +579,62 @@ def signing_key():
 
 # ------------------------------------------------------------------ processes
 
+def syscall_filter():
+  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, any call of another ABI (i386, x32), whose numbers
+  differ, prlimit64 on a pid (glibc starts with one on 0, itself) and an fcntl of FCNTL_OWNER fail with EPERM."""
+  load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06   # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JGE|K, BPF_RET|K
+  code = [(load, 0, 0, 4), (equal, 0, 'deny', 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
+          (load, 0, 0, 0), (at_least, 'deny', 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
+          *((equal, 'deny', 0, nr) for nr in DENIED_SYSCALLS),
+          # the low half of args[0] and args[1]: the kernel takes a pid and a cmd as 32 bits
+          (equal, 0, 2, PRLIMIT64), (load, 0, 0, 16), (equal, 'allow', 'deny', 0),
+          (equal, 0, 'allow', FCNTL), (load, 0, 0, 24), *((equal, 'deny', 0, cmd) for cmd in FCNTL_OWNER),
+          (ret, 0, 0, 0x7FFF0000), (ret, 0, 0, 0x00050000 | errno.EPERM)]   # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
+  verdict = {'allow': len(code) - 2, 'deny': len(code) - 1}   # jumps count from the next instruction
+  return b''.join(struct.pack('<HBBI', op, *(verdict[j] - i - 1 if j in verdict else j for j in (jt, jf)), k)
+                  for i, (op, jt, jf, k) in enumerate(code))
+
+
+def confined(argv, dev, run_dir, scratch, seccomp):
+  """`argv`, a CONFINED tool on the device node `dev`, behind util-linux setpriv, which execs it only once all of this
+  holds (its do_landlock and do_seccomp_filter exit otherwise): no new privileges, the filter file `seccomp`, and of
+  the file system only /usr, the tool's venv, CONFINED_FILES and `run_dir` to read, `dev` to read and write, and
+  `scratch` for plain files and dirs. `run_dir` stays read-only: the harness and J-Link write to and load from its
+  files, unconfined."""
+  run = 'execute,read-file,read-dir'
+  venv = Path(shutil.which(argv[0]) or argv[0]).resolve().parents[1]
+  rules = [(run, '/usr'), *([(run, venv)] if (venv / 'pyvenv.cfg').is_file() else []),
+           *(('read-file', f) for f in CONFINED_FILES if os.path.exists(f)), ('read-file', run_dir),
+           ('read-file,write-file', dev),
+           ('read-file,read-dir,write-file,truncate,make-reg,make-dir,remove-file,remove-dir', scratch)]
+  return ['setpriv', '--no-new-privs', '--seccomp-filter', str(seccomp), '--landlock-access', 'fs',
+          *(a for access, path in rules for a in ('--landlock-rule', f'path-beneath:{access}:{path}')), '--', *argv]
+
+
+def effective(argv):
+  """argv as hil_flash._program gives it, the program's basename first; a confined tool's is the tool, which its setpriv
+  execs."""
+  program = provider()._program(argv)
+  if program[0] == 'setpriv' and '--' in program:
+    return provider()._program(program[program.index('--') + 1:])
+  return program
+
+
 class Tools:
   """Every child runs under hil_process.run_tracked, which proves its process tree ended (`cleanup` 'done') or names
   a receipt; one that is not proven ended stops the battery (NotEnded) and its receipt goes to the board's cleanup log.
-  run_tracked keeps a child's files in `dir` until it is proven ended, for resolve_restored to recheck its receipt."""
+  run_tracked keeps a child's files in `dir` until it is proven ended, for resolve_restored to recheck its receipt.
+  spawn confines each CONFINED tool that names a device."""
   def __init__(self, workdir, log):
     self.dir, self.log, self.receipts = process().state_dir(str(workdir), 'ops'), log, []
+    self.run_dir, self.seccomp = Path(workdir), Path(workdir) / 'confined.bpf'
+    self.seccomp.write_bytes(syscall_filter())
 
   def run(self, cmd, cwd=None, *, env=None, timeout):
     """hil_flash's runner contract: a CompletedProcess carrying `cleanup` and `receipt`."""
-    if env:
-      raise ValueError('no tool here takes an environment')
     argv = [str(a) for a in cmd]
     try:
-      r = process().run_tracked(argv, cwd=cwd, timeout=timeout, settle=SETTLE, state_dir=self.dir, quiet=True)
+      r = process().run_tracked(argv, cwd=cwd, env=env, timeout=timeout, settle=SETTLE, state_dir=self.dir, quiet=True)
     except BaseException as e:
       self.note(argv, getattr(e, 'cleanup', 'unknown'), getattr(e, 'receipt', None))
       raise
@@ -554,7 +646,7 @@ class Tools:
 
   def note(self, argv, cleanup, receipt):
     if cleanup != 'done' or receipt is not None:
-      self.receipts.append({'cmd': argv[0], 'cleanup': cleanup, 'receipt': receipt})
+      self.receipts.append({'cmd': effective(argv)[0], 'cleanup': cleanup, 'receipt': receipt})
 
   def check(self, what):
     if self.receipts:
@@ -568,9 +660,27 @@ class Tools:
 
   def spawn(self, argv, timeout):
     """(exit, output) of a bounded child; exit 124 on the bound."""
-    r = self.run(argv, timeout=timeout)
-    self.check(Path(str(argv[0])).name)
+    argv = [str(a) for a in argv]
+    program = effective(argv)
+    if program[0] in CONFINED and (dev := tool_device(program)):
+      with tempfile.TemporaryDirectory(prefix='hil-dut-', ignore_cleanup_errors=True) as scratch:
+        r = self.run(confined(argv, dev, self.run_dir, scratch, self.seccomp), env={'TMPDIR': scratch}, timeout=timeout)
+    else:
+      r = self.run(argv, timeout=timeout)
+    self.check(program[0])
     return r.returncode, process().cmd_stdout_text(r.stdout) + process().cmd_stdout_text(r.stderr or '')
+
+  def prove_confinement(self, *tools):
+    """Refused unless each of `tools` starts confined here, on /dev/null: before any hardware access."""
+    for tool in tools:
+      args, shows = CONFINED[tool]
+      try:
+        code, out = self.spawn([tool, *args], PREFLIGHT_TIMEOUT)
+      except (StepFail, OSError) as e:
+        code, out = None, f'{type(e).__name__}: {e}'
+      if shows not in out:
+        raise Refused(f'{tool} does not start confined (util-linux setpriv with landlock on x86-64, SKILL.md '
+                      f'Execution): exit {code}: {out.strip()[-200:]}')
 
   def child_json(self, argv, timeout, what):
     code, out = self.spawn([sys.executable, '-B', __file__, *argv], timeout)
@@ -878,10 +988,14 @@ class Battery:
     return {**ev, 'method': 'gpregret', 'readBack': len(got)}
 
   def serial(self, nonce, singlebank=True, edit=None):
-    """App `nonce` through CDC-only serial DFU (SKILL.md Execution, serial), its package rewritten by `edit`."""
+    """App `nonce` through CDC-only serial DFU (SKILL.md Execution, serial), its package rewritten by `edit`, until the
+    bootloader left on activation."""
     fx = fixture(self.f, nonce)
     ev, tty = self.enter_cdc()
     self.dfu_serial(self.package(fx['image'], f'serial-{nonce.hex()[:8]}', edit), tty, singlebank)
+    # adafruit-nrfutil can exit before the bootloader left the bus; one whose CDC PID is its UF2 PID (pca10056) would
+    # pass for the drive coming back in app_ran
+    self.cdc_gone('the bootloader leaving on activation')
     return {**ev, 'tty': tty, **shown(fx, nonce)}
 
   def package(self, image, name, edit=None):
@@ -1006,7 +1120,6 @@ class Battery:
     activation, it reads back in both banks with bank 0 valid."""
     fx = fixture(self.f, nonce)
     ev = self.serial(nonce, singlebank=False)
-    self.cdc_gone('the bootloader leaving on activation')
     ev['bank0'] = self.bank_check(fx['image'], fx['image'], ['g'])
     return ev
 
@@ -1318,7 +1431,7 @@ def dut_nodes(argv, pid=None):
   without `serial` (genpkg), or its device is a file or gone: a node gone cannot reach the board's current device.
   Refused when it cannot tell: the device or the fds cannot be read, or the tool names no device and `pid` is None.
   A run_tracked supervisor is the tool its job runs (supervised_nodes)."""
-  program = provider()._program(argv)
+  program = effective(argv)
   if program[:2] == ['hil_process.py', '--supervise']:
     return supervised_nodes(argv, program[2:3], pid)
   dev = tool_device(program)
@@ -1332,7 +1445,7 @@ def dut_nodes(argv, pid=None):
 
 
 def tool_device(program):
-  """The device a DUT-side tool names, `program` its command line as _program gives it; '' when it names none, None
+  """The device a DUT-side tool names, `program` its command line as effective gives it; '' when it names none, None
   when it is no such tool or adafruit-nrfutil without `serial` (genpkg)."""
   name, *args = program
   if name not in DUT_TOOLS or name == 'hil_test.py' and args[:1] not in (['fat-read'], ['flush']) \
@@ -1360,7 +1473,7 @@ def supervised_nodes(argv, job, pid):
     if any(name in cmd for name in DUT_TOOLS):
       raise Refused(f'run_tracked supervisor of a shell command naming a DUT-side tool: {" ".join(argv)}')
     return []
-  dev = tool_device(provider()._program(cmd))
+  dev = tool_device(effective(cmd))
   if dev is None:
     return []
   if not dev:
@@ -1496,6 +1609,19 @@ def publish(result, run_dir, args, argv):
     result['reportError'] = f'report not published: {type(e).__name__}: {e}'
 
 
+def reclaim(run_dir):
+  """Removes all `run_dir` holds but hil.log and ops, which a later run may recheck (earlier_runs); '' or why not."""
+  try:
+    for p in run_dir.iterdir():
+      if p.is_dir() and p.name != 'ops':
+        shutil.rmtree(p)
+      elif p.is_file() and p.name != 'hil.log':
+        p.unlink()
+  except OSError as e:
+    return f'run dir not reclaimed: {type(e).__name__}: {e}'
+  return ''
+
+
 def cmd_run(args, argv):
   run_dir = Path(args.run_root or ROOT / 'cmake-build' / 'hil') / f'run-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}'
   run_dir.mkdir(parents=True)
@@ -1504,9 +1630,13 @@ def cmd_run(args, argv):
          'cleanup': {'pass': True, 'state': 'untouched'}}
   result = {'pass': False, 'caveat': '', 'results': [row], 'reportPath': str(run_dir / 'hil_report.json'),
             'uncovered': list(UNCOVERED)}
+  bat = None
 
   def finish(code):
     result['exitCode'] = code
+    # a tool not proven ended may still use the copies; a failed cleanup alone needs none of them
+    if args.firmware_only and not (bat and bat.tools.receipts):
+      note(row, 'detail', reclaim(run_dir))
     publish(result, run_dir, args, argv)
     print(json.dumps(result, sort_keys=True))
     return code
@@ -1517,15 +1647,17 @@ def cmd_run(args, argv):
       raise Refused(f'{args.board} is pending commissioning (no nrf52.reentry): commissioning.md')
     if args.fail_at and args.fail_at not in PROFILE_STEPS[args.profile]:
       raise Refused(f'--fail-at {args.fail_at} is no step of profile {args.profile}: {PROFILE_STEPS[args.profile]}')
-    rec, rrow, copies = admit(args.build_record, args.board, args.roster, run_dir, args.profile)
-    f = facts(args.board, rrow, copies, run_dir / args.profile)
-    home = None
-    if args.profile != 'default':
-      _, hrow, hcopies = admit(args.build_record, args.board, args.roster, run_dir)
-      home = facts(args.board, hrow, hcopies, run_dir / 'default')
+    with (fork_build(args) if args.firmware_only
+          else contextlib.nullcontext((args.build_record, args.base_dir, None))) as (record, base_dir, tree):
+      rec, rrow, copies = admit(record, args.board, args.roster, run_dir, args.profile, tree)
+      f = facts(args.board, rrow, copies, run_dir / args.profile)
+      home = None
+      if args.profile != 'default':
+        _, hrow, hcopies = admit(record, args.board, args.roster, run_dir, tree=tree)
+        home = facts(args.board, hrow, hcopies, run_dir / 'default')
+      base = admit_base(board, base_dir, run_dir)
     row['firmware'] = {'version': f['version'], 'buildRecord': args.build_record, 'merged': rrow['sha256']['merged'],
-                       'head': rec['input']['head'], 'profile': args.profile}
-    base = admit_base(board, args.base_dir, run_dir)
+                       'head': rec['input']['head'], 'profile': args.profile, 'firmwareOnly': args.firmware_only}
     row['selfUpdateBase'] = {k: base[k] for k in ('version', 'file', 'sha256')}
     for tool, what in (('mcopy', 'mtools'), ('adafruit-nrfutil', 'the farm\'s hil-venv')):
       if not shutil.which(tool):
@@ -1533,6 +1665,7 @@ def cmd_run(args, argv):
     try:
       bat = Battery(board, f, run_dir, log, args.fail_at, args.profile, home)
       row['steps'] = bat.steps   # appended to as the battery runs
+      bat.tools.prove_confinement(*CONFINED)
     except OSError as e:
       raise Refused(f'ops dir in {run_dir}: {type(e).__name__}: {e}')
   except Refused as e:
@@ -1632,6 +1765,7 @@ def cmd_manual(args, argv):
       f = facts(args.board, rrow, copies, workdir / 'default')
       try:
         bat = Battery(board, f, workdir, workdir / 'hil.log')
+        bat.tools.prove_confinement('mcopy')   # install too: the restore that must follow it copies
       except OSError as e:
         raise Refused(f'ops dir in {workdir}: {type(e).__name__}: {e}')
       try:
@@ -1751,8 +1885,9 @@ def main(argv=None):
     p.add_argument('roster')
     if name == 'run':
       p.add_argument('--lock-wait', type=float, default=0)
-      p.add_argument('--base-dir', required=True, help="holds the roster's nrf52.selfUpdateBase file")
+      p.add_argument('--base-dir', help="holds the roster's nrf52.selfUpdateBase file; a fork's build brings it along")
       p.add_argument('--profile', choices=list(PROFILE_STEPS), default='default')
+      p.add_argument('--firmware-only', action='store_true', help="the build is a fork's: its images alone, as data")
       p.add_argument('--fail-at', choices=sorted({s for steps in PROFILE_STEPS.values() for s in steps}))
     elif name == 'install':
       p.add_argument('--under-hold', required=True, metavar='REASON')
@@ -1773,9 +1908,13 @@ def main(argv=None):
   if args.cmd == 'flush':
     return flush_main(args)
   if args.cmd == 'run':
+    if args.firmware_only == bool(args.base_dir):
+      ap.error('run takes either --base-dir or --firmware-only')
     return cmd_run(args, argv)
   return cmd_manual(args, argv)
 
 
 if __name__ == '__main__':
+  # every child inherits fd 0: a tool the DUT took over would hold the operator's terminal
+  os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
   sys.exit(main())
