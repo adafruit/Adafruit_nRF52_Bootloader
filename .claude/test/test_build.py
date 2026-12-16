@@ -50,7 +50,8 @@ class Classify(unittest.TestCase):
       self.assertEqual((rule, sel['boards']), ('board', {'pca10100'}), p)
 
   def test_contract_changes_build_the_representatives(self):
-    for p in ('.claude/skills/build/scripts/check_build.py', 'test/hil/fixture/main.c', '.github/workflows/hil.yml'):
+    for p in ('.claude/skills/build/scripts/check_build.py', 'test/hil/fixture/main.c', '.github/workflows/hil.yml',
+              '.github/workflows/hil_comment.yml'):
       self.assertEqual(self.rule(p)[2]['boards'], set(cb.REPRESENTATIVES), p)
 
   def test_removed_board_builds_nothing(self):

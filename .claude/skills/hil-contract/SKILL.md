@@ -50,6 +50,18 @@ string (none in a SIGNED_FW build, which has no drive), VID, the UF2 and CDC-onl
 `board.h`, the app start (`MBR_SIZE` plus the SoftDevice's `SD_FLASH_SIZE`) and the RAM end from the record's
 SoftDevice and the MCU's linker script.
 
+### Fork
+
+`hil_test.py run --firmware-only` takes the build of a fork's pull request as data (agentrc's `hil` skill, Fork pull
+requests): every program on the rig is this checkout's. `hil_fork.py admit` checks it first, in a process with limited
+CPU time and memory, and passes on only the files the record names for the profile and the default's, each a plain file
+of that profile's build dir that hashes as recorded, and the roster's `selfUpdateBase` file by the roster's own sha256.
+Dropped from the checks above are the commit, cleanliness, submodules, roster and agentrc identity, none of which a
+fork's record could vouch for; every other one stays. The release package must hold its manifest and the one image and
+init packet that names, since `adafruit-nrfutil` opens the names in a manifest unchecked. The board's facts come from
+this checkout, so a fork that changes its USB identity, SoftDevice or linker script is refused or fails a step.
+`install` and `restore` never take such a build: recover a board from one of this repository.
+
 ## Execution
 
 On the rig, from a clean checkout at the record's HEAD (exit 2 otherwise):
@@ -149,9 +161,9 @@ receipt goes to the board's cleanup log, which a later restore rechecks (Recover
 
 ### CI
 
-`.github/workflows/hil.yml` runs the batteries for a pull request from this repository (never a fork) and for a
-dispatch naming boards (`fail_at` for acceptance only, passed to each profile whose battery has that step; a step of no
-profile fails the job). `select` runs the selector above against the merge base and reports a board pending
+`.github/workflows/hil.yml` runs the batteries for a pull request from this repository (a fork's is only built) and for
+a dispatch naming boards (`fail_at` for acceptance only, passed to each profile whose battery has that step; a step of
+no profile fails the job). `select` runs the selector above against the merge base and reports a board pending
 commissioning as uncovered; `hil-build` builds each board's HIL record, every profile, on a hosted runner with CI's
 arm-gcc and the agentrc pin, downloads each board's `selfUpdateBase` release asset into `cmake-build/hil-base/`, and
 uploads them with the record's artifacts; `hil-run`, on the rig's `nrf52-bootloader` runner (agentrc
@@ -161,6 +173,14 @@ uploads them with the record's artifacts; `hil-run`, on the rig's `nrf52-bootloa
 builds nothing. `pr-comment` posts the sticky `hil-report` comment (`hil_comment.py`), one table per board and profile,
 only from the newest attempt of the newest run for the PR's head, judging each newest report by the report core's
 shared run rules. Runs are never cancelled: a newer push waits.
+
+For a fork's pull request `.github/workflows/hil_comment.yml`, which `workflow_run` always takes from the default
+branch, starts when that run ends. `plan` finds the pull request and reads the fork's selection, of which only
+commissioned boards of this roster go on (`hil_comment.py fork-plan`). `hil-run-fork` is the rig job: a default-branch
+checkout running `run --firmware-only` (Build, Fork) over the fork's `hil-build` per board and profile, in the same
+`hil-state`, its directory named for its own run. `hil-comment` posts the same sticky comment from that run's own
+reports, never one the fork's run uploaded, names the harness commit, and lists what the pull request changes of the
+harness or of the sources the facts come from, which was not used: test those from a branch of this repository.
 
 ## Reservation
 

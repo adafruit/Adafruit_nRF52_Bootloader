@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT
 """The bootloader's HIL battery on one rig board (.claude/skills/hil-contract/SKILL.md). The last stdout line is JSON.
 
-  hil_test.py run -b BOARD --build-record REC --base-dir DIR [--profile P] [--run-root DIR] [--lock-wait S]
-                [--fail-at STEP] ROSTER
+  hil_test.py run -b BOARD --build-record REC (--base-dir DIR | --firmware-only) [--profile P] [--run-root DIR]
+                [--lock-wait S] [--fail-at STEP] ROSTER
   hil_test.py install -b BOARD --build-record REC --under-hold REASON ROSTER
   hil_test.py restore -b BOARD --build-record REC (--under-hold REASON | --recover-holder PID) ROSTER
   hil_test.py fat-read --dev DEV --file NAME [--offset N] [--length N]   (child: one bounded FAT read)
   hil_test.py flush --dev DEV                                             (child: fsync of the drive)
+
+`--firmware-only`: REC and its files are a fork's build, taken as data (SKILL.md Build, Fork), the self-update base too.
 
 Exit: 0 pass (and cleaned up), 1 a step failed or the board did not run, 2 refused before any hardware access,
 4 cleanup failed (run) or a command failed after touching the board (install, restore): a run's failure is logged in
@@ -27,6 +29,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -45,6 +48,7 @@ NVMC_READY, NVMC_CONFIG, NVMC_ERASEALL = 0x4001E400, 0x4001E504, 0x4001E50C
 CONFIG_REN, CONFIG_EEN = 0, 2
 GPREGRET = 0x4000051C
 DFU_MAGIC_UF2_RESET, DFU_MAGIC_SERIAL_ONLY_RESET = 0x57, 0x4E   # src/main.c
+FORK_ADMIT_TIMEOUT = 300     # s; hil_fork.py limits its own CPU time below it
 ADAFRUIT_DEVICE_TYPE = 0x0052   # src/dfu_init.c: every init packet's device type
 MBR_SIZE = 0x1000            # nrf_mbr.h
 PAGE = 0x1000                # nRF52840 flash: 256 pages of 4 kB (PS v1.7 4.2.2); src/flash_nrf5x.c buffers one page
@@ -196,10 +200,31 @@ def git(*args):
     raise Refused(str(e))
 
 
-def admit(record_path, board, roster_path, workdir, profile='default'):
+@contextlib.contextmanager
+def fork_build(args):
+  """(record, base dir, tree) of the fork's build `args` names, as hil_fork.py admits it, a process of its own that a
+  hostile file can only end; Refused with its reason."""
+  with tempfile.TemporaryDirectory(prefix='hil-fork-') as tree:
+    why = 'no result'
+    try:
+      p = subprocess.run([sys.executable, str(HERE / 'hil_fork.py'), 'admit', '--build-record', args.build_record,
+                          '--board', args.board, '--profile', args.profile, '--roster', args.roster, '--out', tree],
+                         capture_output=True, text=True, timeout=FORK_ADMIT_TIMEOUT)
+      why = f'exit {p.returncode}'
+      got = json.loads(p.stdout.splitlines()[-1])
+      ok, why = p.returncode == 0 and got['pass'] is True, got.get('error') or why
+    except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
+      ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
+    if not ok:
+      raise Refused(f"fork's build refused: {why}"[:400])
+    yield Path(tree) / 'record.json', Path(tree) / 'cmake-build/hil-base', Path(tree)
+
+
+def admit(record_path, board, roster_path, workdir, profile='default', tree=None):
   """The build record's row for `board` in `profile` (check_build.hil_profiles), checked against this checkout, the
   roster and the agentrc loaded here, its artifacts copied into `workdir`/`profile` from bytes that hash as recorded.
-  Refused otherwise."""
+  Refused otherwise. `tree`: the record and its files are a fork's, admitted there (fork_build); what it was built from
+  is not this checkout, and its word for that would prove nothing."""
   try:
     rec = json.loads(Path(record_path).read_text())
   except (OSError, ValueError) as e:
@@ -209,8 +234,8 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
   if not rec.get('pass') or len(rows) != 1 or 'hilRecord' not in rec or 'sha256' not in rows[0]:
     raise Refused(f'{record_path}: not a passing HIL record of {board} in profile {profile} (check_build.py --board '
                   f'{board} --shared --hil-config {roster_path})')
-  row, inp = rows[0], rec.get('input')
-  if not isinstance(inp, dict):
+  row = rows[0]
+  if not isinstance(rec.get('input'), dict):
     raise Refused(f'{record_path}: no input record')
   try:
     want, key = build().hil_profiles()[profile], build().SIGNED_FW_TEST_KEY
@@ -227,6 +252,20 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
     raise Refused(f'{record_path}: not profile {profile}\'s configuration (defines {rec.get("defines")}, {wrong})')
   if set(row.get('artifacts') or {}) != ARTIFACTS or set(row.get('sha256') or {}) != ARTIFACTS:
     raise Refused(f'{record_path}: artifacts {sorted(row.get("artifacts") or {})} are not {sorted(ARTIFACTS)}')
+  if tree is None:
+    check_provenance(record_path, rec, roster_path)
+  copies, into = {}, Path(workdir) / profile
+  into.mkdir(exist_ok=True)
+  for name, rel in row['artifacts'].items():
+    src = (tree or ROOT) / rel
+    copies[name] = into / src.name
+    copy_pinned(src, copies[name], row['sha256'][name], f'{rel} does not hash as {record_path} records: rebuild')
+  return rec, row, copies
+
+
+def check_provenance(record_path, rec, roster_path):
+  """Refused unless `rec` was built from this checkout's clean HEAD and submodules, for this roster and agentrc."""
+  inp = rec['input']
   head, dirty = git('rev-parse', 'HEAD').strip(), bool(git('status', '--porcelain').strip())
   if inp.get('dirty') or inp.get('head') != head or dirty:
     raise Refused(f'{record_path} was built from {inp.get("head")} (dirty {inp.get("dirty")}); this checkout is '
@@ -246,13 +285,6 @@ def admit(record_path, board, roster_path, workdir, profile='default'):
   bound = rec['hilRecord'].get('agentrc') or {}
   if (bound.get('commit'), bound.get('sha256')) != (here.get('commit'), here.get('sha256')):
     raise Refused(f'{record_path} binds agentrc {bound.get("commit")}, this run loads {here.get("commit")}: rebuild')
-  copies, into = {}, Path(workdir) / profile
-  into.mkdir(exist_ok=True)
-  for name, rel in row['artifacts'].items():
-    src = ROOT / rel
-    copies[name] = into / src.name
-    copy_pinned(src, copies[name], row['sha256'][name], f'{rel} does not hash as {record_path} records: rebuild')
-  return rec, row, copies
 
 
 def parse_hex(path):
@@ -1517,15 +1549,17 @@ def cmd_run(args, argv):
       raise Refused(f'{args.board} is pending commissioning (no nrf52.reentry): commissioning.md')
     if args.fail_at and args.fail_at not in PROFILE_STEPS[args.profile]:
       raise Refused(f'--fail-at {args.fail_at} is no step of profile {args.profile}: {PROFILE_STEPS[args.profile]}')
-    rec, rrow, copies = admit(args.build_record, args.board, args.roster, run_dir, args.profile)
-    f = facts(args.board, rrow, copies, run_dir / args.profile)
-    home = None
-    if args.profile != 'default':
-      _, hrow, hcopies = admit(args.build_record, args.board, args.roster, run_dir)
-      home = facts(args.board, hrow, hcopies, run_dir / 'default')
+    with (fork_build(args) if args.firmware_only
+          else contextlib.nullcontext((args.build_record, args.base_dir, None))) as (record, base_dir, tree):
+      rec, rrow, copies = admit(record, args.board, args.roster, run_dir, args.profile, tree)
+      f = facts(args.board, rrow, copies, run_dir / args.profile)
+      home = None
+      if args.profile != 'default':
+        _, hrow, hcopies = admit(record, args.board, args.roster, run_dir, tree=tree)
+        home = facts(args.board, hrow, hcopies, run_dir / 'default')
+      base = admit_base(board, base_dir, run_dir)
     row['firmware'] = {'version': f['version'], 'buildRecord': args.build_record, 'merged': rrow['sha256']['merged'],
-                       'head': rec['input']['head'], 'profile': args.profile}
-    base = admit_base(board, args.base_dir, run_dir)
+                       'head': rec['input']['head'], 'profile': args.profile, 'firmwareOnly': args.firmware_only}
     row['selfUpdateBase'] = {k: base[k] for k in ('version', 'file', 'sha256')}
     for tool, what in (('mcopy', 'mtools'), ('adafruit-nrfutil', 'the farm\'s hil-venv')):
       if not shutil.which(tool):
@@ -1751,8 +1785,9 @@ def main(argv=None):
     p.add_argument('roster')
     if name == 'run':
       p.add_argument('--lock-wait', type=float, default=0)
-      p.add_argument('--base-dir', required=True, help="holds the roster's nrf52.selfUpdateBase file")
+      p.add_argument('--base-dir', help="holds the roster's nrf52.selfUpdateBase file; a fork's build brings it along")
       p.add_argument('--profile', choices=list(PROFILE_STEPS), default='default')
+      p.add_argument('--firmware-only', action='store_true', help="the build is a fork's: its images alone, as data")
       p.add_argument('--fail-at', choices=sorted({s for steps in PROFILE_STEPS.values() for s in steps}))
     elif name == 'install':
       p.add_argument('--under-hold', required=True, metavar='REASON')
@@ -1773,6 +1808,8 @@ def main(argv=None):
   if args.cmd == 'flush':
     return flush_main(args)
   if args.cmd == 'run':
+    if args.firmware_only == bool(args.base_dir):
+      ap.error('run takes either --base-dir or --firmware-only')
     return cmd_run(args, argv)
   return cmd_manual(args, argv)
 
