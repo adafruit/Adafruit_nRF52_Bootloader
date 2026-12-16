@@ -63,8 +63,8 @@ this checkout, so a fork that changes its USB identity, SoftDevice or linker scr
 `install` and `restore` never take such a build: recover a board from one of this repository.
 
 Admission checks the files, not what the code does: a fork's firmware runs unrestricted on the shared DK and can lock
-its debug port (Recovery, a locked debug port). On the host only the
-kernel, confined tools and the Python FAT reader parse what it serves over USB (Execution).
+its debug port (Recovery, a locked debug port). On the host only the kernel, confined tools and the Python FAT reader
+parse what it serves over USB (Execution).
 
 ## Execution
 
@@ -168,10 +168,11 @@ receipt goes to the board's cleanup log, which a later restore rechecks (Recover
 `mcopy` and `adafruit-nrfutil dfu serial` parse what the DUT serves, so every one runs confined, whoever built the
 firmware (`hil_test.py` `confined`): `setpriv` sets no-new-privileges, a seccomp filter and landlock rules, then execs
 the tool. It reads `/usr`, its own venv, three files of `/etc` and the run dir, writes only its device node and a
-private temporary dir deleted after it, and opens no socket, changes no file's mode, owner, times or xattrs, signals no
-process through the kill calls and traces none outside itself. A tool its DUT took over still has its own environment,
-the files above, that device's ioctls and its output in `hil.log`, and can use up CPU, memory or disk until its bound.
-JLinkExe, `genpkg` (the harness's own input) and the Python FAT reader are not confined.
+private temporary dir deleted after it, and opens no socket, SysV IPC object or POSIX queue and changes no file's mode,
+owner, times or xattrs. It signals no process through the kill calls or as a descriptor's owner (`F_SETOWN`), changes no
+other process's limits, priority or scheduling, and traces none outside itself. A tool its DUT took over still has its
+own environment, the files above, that device's ioctls and its output in `hil.log`, and can use up CPU, memory or disk
+until its bound. JLinkExe, `genpkg` (the harness's own input) and the Python FAT reader are not confined.
 
 ### CI
 

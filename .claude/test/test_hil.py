@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import struct
@@ -1863,6 +1864,52 @@ print(json.dumps(out))
 '''
 
 
+# a CONFINED tool its DUT took over: argv names the device and the process it tries to change or signal
+MEDDLING = '''
+import ctypes, fcntl, json, os, resource, struct, sys
+victim = int(sys.argv[3])
+libc = ctypes.CDLL(None, use_errno=True)
+def call(name, *args):
+  if getattr(libc, name)(*args) == -1:
+    raise OSError(ctypes.get_errno(), name)
+r, w = os.pipe()
+def own(cmd, owner):   # SIGIO, which ends a process that does not handle it, to the pipe's owner
+  fcntl.fcntl(r, cmd, owner)
+  fcntl.fcntl(r, fcntl.F_SETFL, os.O_ASYNC)
+  os.write(w, b'x')
+tries = {
+  'own limits': lambda: resource.prlimit(0, resource.RLIMIT_CORE, (0, 0)),
+  'own flags': lambda: fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_NONBLOCK),
+  'prlimit': lambda: resource.prlimit(victim, resource.RLIMIT_NOFILE, (9, 9)),
+  'setpriority': lambda: os.setpriority(os.PRIO_PROCESS, victim, os.getpriority(os.PRIO_PROCESS, victim) + 1),
+  'sched_setparam': lambda: os.sched_setparam(victim, os.sched_param(0)),
+  'sched_setscheduler': lambda: os.sched_setscheduler(victim, os.SCHED_BATCH, os.sched_param(0)),
+  'sched_setaffinity': lambda: os.sched_setaffinity(victim, [min(os.sched_getaffinity(victim))]),
+  'sched_setattr': lambda: call('syscall', 314, victim, struct.pack('=IIQiIQQQ', 48, 3, 0, 1, 0, 0, 0, 0), 0),
+  'ioprio_set': lambda: call('syscall', 251, 1, victim, 3 << 13),   # IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE
+  # on no object: refused by the filter or not found
+  'shmget': lambda: call('shmget', 0, 0, 0), 'shmat': lambda: call('shmat', -1, None, 0),
+  'shmctl': lambda: call('shmctl', -1, 0, None),
+  'semget': lambda: call('semget', 0, -1, 0), 'semctl': lambda: call('semctl', -1, 0, 0),
+  'semop': lambda: call('syscall', 65, -1, None, 1), 'semtimedop': lambda: call('semtimedop', -1, None, 1, None),
+  'msgget': lambda: call('msgget', 0x7e57, 0), 'msgctl': lambda: call('msgctl', -1, 0, None),
+  'msgsnd': lambda: call('msgsnd', -1, struct.pack('l', 1), 0, 0),
+  'msgrcv': lambda: call('msgrcv', -1, bytes(8), 0, 0, 0),
+  'mq_open': lambda: call('mq_open', b'/no-such-queue', 0),
+  'mq_unlink': lambda: call('syscall', 241, b'no-such-queue'),   # glibc's turns EPERM into EACCES
+  'F_SETOWN': lambda: own(fcntl.F_SETOWN, victim),
+  'F_SETOWN_EX': lambda: own(15, struct.pack('ii', 1, victim))}   # F_OWNER_PID
+out = {}
+for name, fn in tries.items():
+  try:
+    fn()
+    out[name] = None
+  except OSError as e:
+    out[name] = e.errno
+print(json.dumps(out))
+'''
+
+
 @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
 class Confinement(unittest.TestCase):
   """The real setpriv, landlock and seccomp filter around a tool Tools.spawn starts."""
@@ -1896,6 +1943,24 @@ class Confinement(unittest.TestCase):
     plain = subprocess.run(argv, env={**os.environ, 'TMPDIR': self.tmp}, capture_output=True, text=True)
     refused = {k for k, v in json.loads(plain.stdout).items() if v is not None}
     self.assertEqual(refused - {'ptrace', 'xattr outside'}, {'privileges'}, plain.stdout)   # yama, the file system
+
+  def test_a_hostile_tool_changes_and_signals_no_other_process(self):
+    victim = running(self, ['sleep', '30'])
+    state = lambda: (resource.prlimit(victim.pid, resource.RLIMIT_NOFILE), os.getpriority(os.PRIO_PROCESS, victim.pid),
+                     os.sched_getscheduler(victim.pid), os.sched_getaffinity(victim.pid), victim.poll())
+    before, argv = state(), [venv_tool(self, 'mcopy', MEDDLING), '-i', '/dev/null', str(victim.pid)]
+    code, out = self.tools.spawn(argv, 20)
+    self.assertEqual(code, 0, out)
+    got, own = json.loads(out), {'own limits', 'own flags'}
+    self.assertEqual({k: v for k, v in got.items() if v != errno.EPERM}, dict.fromkeys(own), got)
+    self.assertEqual(state(), before)
+    # unconfined it changes and signals the victim, and the kernel, not a permission, refuses the IPC on no object
+    plain = json.loads(subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout)
+    self.assertNotIn(errno.EPERM, plain.values(), plain)
+    self.assertEqual({k for k, v in plain.items() if v is None},
+                     {*own, 'prlimit', 'setpriority', 'sched_setparam', 'sched_setscheduler', 'sched_setaffinity',
+                      'sched_setattr', 'ioprio_set', 'F_SETOWN', 'F_SETOWN_EX'}, plain)
+    self.assertEqual(victim.wait(5), -signal.SIGIO)
 
   @unittest.skipUnless(shutil.which('mcopy'), 'mtools is not installed')
   def test_mcopy_copies_confined_and_nowhere_else(self):

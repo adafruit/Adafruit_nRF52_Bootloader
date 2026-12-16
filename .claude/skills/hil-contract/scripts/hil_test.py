@@ -81,12 +81,16 @@ CONFINED = {'mcopy': (['-i', '/dev/null', '--version'], 'Mtools version'),
             'adafruit-nrfutil': (['dfu', 'serial', '-p', '/dev/null', '--help'], 'Usage:')}
 CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # read beside /usr
 # x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
-# host runs commands for whoever connects), no file metadata and no signal
+# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object
 DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
                    90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
                    188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
                    132, 235, 261, 280, 469,                   # utime, utimes, futimesat, utimensat, file_setattr
-                   62, 129, 200, 234, 297, 424)               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
+                   62, 129, 200, 234, 297, 424,               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
+                   141, 142, 144, 203, 251, 314,              # setpriority, sched_set*, ioprio_set
+                   29, 30, 31, 64, 65, 66, 220,               # SysV shm*, sem*
+                   68, 69, 70, 71, 240, 241)                  # SysV msg*, mq_open, mq_unlink
+PRLIMIT64, FCNTL, FCNTL_OWNER = 302, 72, (8, 15)              # F_SETOWN, F_SETOWN_EX: whom O_ASYNC signals
 DUT_SCAN_BOUND = 20.0         # s for dut_tools' scan and pgrep: a cmdline read takes the target's mm lock, can block
 UICR_NRFFW = (0x10001014, 0x1000101C)   # NRFFW[0] bootloader address, NRFFW[1] MBR parameter page
 ARTIFACTS = {'elf', 'hex', 'hexMbr', 'map', 'merged', 'uf2Mbr', 'update', 'zip'}   # check_build.expected_artifacts
@@ -576,15 +580,19 @@ def signing_key():
 # ------------------------------------------------------------------ processes
 
 def syscall_filter():
-  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, and any call of another ABI (i386, x32), whose
-  numbers differ, fail with EPERM."""
-  n = len(DENIED_SYSCALLS)
+  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, any call of another ABI (i386, x32), whose numbers
+  differ, prlimit64 on a pid (glibc starts with one on 0, itself) and an fcntl of FCNTL_OWNER fail with EPERM."""
   load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06   # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JGE|K, BPF_RET|K
-  code = [(load, 0, 0, 4), (equal, 0, n + 3, 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
-          (load, 0, 0, 0), (at_least, n + 1, 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
-          *((equal, n - i, 0, nr) for i, nr in enumerate(DENIED_SYSCALLS)),
+  code = [(load, 0, 0, 4), (equal, 0, 'deny', 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
+          (load, 0, 0, 0), (at_least, 'deny', 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
+          *((equal, 'deny', 0, nr) for nr in DENIED_SYSCALLS),
+          # the low half of args[0] and args[1]: the kernel takes a pid and a cmd as 32 bits
+          (equal, 0, 2, PRLIMIT64), (load, 0, 0, 16), (equal, 'allow', 'deny', 0),
+          (equal, 0, 'allow', FCNTL), (load, 0, 0, 24), *((equal, 'deny', 0, cmd) for cmd in FCNTL_OWNER),
           (ret, 0, 0, 0x7FFF0000), (ret, 0, 0, 0x00050000 | errno.EPERM)]   # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
-  return b''.join(struct.pack('<HBBI', *insn) for insn in code)
+  verdict = {'allow': len(code) - 2, 'deny': len(code) - 1}   # jumps count from the next instruction
+  return b''.join(struct.pack('<HBBI', op, *(verdict[j] - i - 1 if j in verdict else j for j in (jt, jf)), k)
+                  for i, (op, jt, jf, k) in enumerate(code))
 
 
 def confined(argv, dev, run_dir, scratch, seccomp):
