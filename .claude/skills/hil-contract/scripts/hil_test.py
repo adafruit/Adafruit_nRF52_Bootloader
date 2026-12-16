@@ -988,10 +988,14 @@ class Battery:
     return {**ev, 'method': 'gpregret', 'readBack': len(got)}
 
   def serial(self, nonce, singlebank=True, edit=None):
-    """App `nonce` through CDC-only serial DFU (SKILL.md Execution, serial), its package rewritten by `edit`."""
+    """App `nonce` through CDC-only serial DFU (SKILL.md Execution, serial), its package rewritten by `edit`, until the
+    bootloader left on activation."""
     fx = fixture(self.f, nonce)
     ev, tty = self.enter_cdc()
     self.dfu_serial(self.package(fx['image'], f'serial-{nonce.hex()[:8]}', edit), tty, singlebank)
+    # adafruit-nrfutil can exit before the bootloader left the bus; one whose CDC PID is its UF2 PID (pca10056) would
+    # pass for the drive coming back in app_ran
+    self.cdc_gone('the bootloader leaving on activation')
     return {**ev, 'tty': tty, **shown(fx, nonce)}
 
   def package(self, image, name, edit=None):
@@ -1116,7 +1120,6 @@ class Battery:
     activation, it reads back in both banks with bank 0 valid."""
     fx = fixture(self.f, nonce)
     ev = self.serial(nonce, singlebank=False)
-    self.cdc_gone('the bootloader leaving on activation')
     ev['bank0'] = self.bank_check(fx['image'], fx['image'], ['g'])
     return ev
 

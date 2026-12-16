@@ -456,6 +456,7 @@ class BatteryRun(unittest.TestCase):
          mock.patch.object(ht, 'cdc_tty', return_value='/dev/ttyACM9'), \
          mock.patch.object(ht.os, 'access', return_value=True), \
          mock.patch.object(ht, 'block_device', return_value=drive), \
+         mock.patch.object(bat, 'cdc_absent', return_value=True), \
          mock.patch.object(bat.tools, 'spawn', side_effect=spawn):
       ev = bat.serial(b'c' * 16)
     reenter.assert_called_once_with(ht.DFU_MAGIC_SERIAL_ONLY_RESET)
@@ -470,6 +471,41 @@ class BatteryRun(unittest.TestCase):
       self.serial_run('Failed to upgrade target. Error is: timeout\n')
     with mock.patch.object(ht, 'USB_TIMEOUT', 0.3), self.assertRaisesRegex(ht.StepFail, 'enumerated a drive'):
       self.serial_run('Device programmed.\n', drive='/dev/sdz')
+
+  def after_transfer(self, left):
+    """When, in s after adafruit-nrfutil exited, Battery.serial then app_ran ended, and their StepFail or None; the
+    bootloader is off the bus while `left(s)`."""
+    bat, nonce, now = self.dual(), b'c' * 16, [0.0]
+    bat.drive.f = bat.f
+    fx = ht.fixture(bat.f, nonce)
+    samples = [{'pc': fx['loop'], 'r0': n, 'r1': fx['marker'], 'ipsr': 0} for n in (1, 9)]
+    clock = mock.Mock(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    with mock.patch.object(ht, 'time', clock), \
+         mock.patch.object(bat, 'enter_cdc', return_value=({}, '/dev/ttyACM9')), \
+         mock.patch.object(bat, 'package', return_value='/p.zip'), \
+         mock.patch.object(bat, 'dfu_serial'), \
+         mock.patch.object(ht.usb(), 'usb_absent', side_effect=lambda **kw: left(now[0])), \
+         mock.patch.object(bat.probe, 'samples', return_value=samples):
+      try:
+        bat.serial(nonce)
+        bat.app_ran(nonce)
+      except ht.StepFail as e:
+        return now[0], str(e)
+    return now[0], None
+
+  def test_the_app_is_judged_once_the_bootloader_left_after_a_serial_transfer(self):
+    with self.subTest('leaves late'):
+      at, failed = self.after_transfer(lambda s: s >= 1)
+      self.assertIsNone(failed)
+      self.assertGreaterEqual(at, 1 + ht.QUIET)
+    with self.subTest('never leaves'):
+      at, failed = self.after_transfer(lambda s: False)
+      self.assertRegex(failed, 'the bootloader leaving on activation not seen')
+      self.assertLess(at, ht.USB_TIMEOUT + 1)
+    with self.subTest('comes back'):
+      at, failed = self.after_transfer(lambda s: 1 <= s < 3)
+      self.assertRegex(failed, 'came back instead of the app')
+      self.assertGreaterEqual(at, 3)
 
   def test_cdc_only_waits_for_the_previous_drive_to_drop(self):
     bat = self.battery()
@@ -660,12 +696,13 @@ class BatteryRun(unittest.TestCase):
     bat, calls = self.dual(), []
     sessions, session = self.bank_session()
     fx = ht.fixture(bat.f, b'a' * 16)
-    serial = mock.Mock(side_effect=lambda n, singlebank: calls.append(('serial', singlebank)) or {})
-    with mock.patch.object(bat, 'serial', serial), \
-         mock.patch.object(ht.Battery, 'cdc_absent', return_value=True), \
-         mock.patch.object(bat.probe, 'session', side_effect=session):
+    with mock.patch.object(bat, 'enter_cdc', return_value=({}, '/dev/ttyACM9')), \
+         mock.patch.object(bat, 'package', return_value='/p.zip'), \
+         mock.patch.object(bat, 'dfu_serial', side_effect=lambda pkg, tty, singlebank: calls.append(singlebank)), \
+         mock.patch.object(bat, 'cdc_gone', side_effect=lambda what: calls.append('gone')), \
+         mock.patch.object(bat.probe, 'session', side_effect=lambda c: calls.append('probe') or session(c)):
       ev = bat.banked(b'a' * 16)
-    self.assertEqual(calls, [('serial', False)])
+    self.assertEqual(calls, [False, 'gone', 'probe'])
     cmds = sessions[0]
     self.assertEqual((cmds[0], cmds[-1]), ('h', 'g'))
     self.assertTrue(cmds[2].endswith('00088000') and cmds[3].endswith('00026000'))
@@ -673,7 +710,6 @@ class BatteryRun(unittest.TestCase):
     self.assertEqual(ev['bank0']['state'], 1)
     sessions, session = self.bank_session(settings=0xFF)
     with mock.patch.object(bat, 'serial', return_value={}), \
-         mock.patch.object(ht.Battery, 'cdc_absent', return_value=True), \
          mock.patch.object(bat.probe, 'session', side_effect=session), self.assertRaisesRegex(ht.StepFail, 'valid'):
       bat.banked(b'a' * 16)
 

@@ -107,7 +107,8 @@ from its own evidence:
    running: one pulse, then two 1500 ms apart; then two 150 ms apart bring the drive back, `INFO_UF2.TXT` as in `dfu`.
 8. `serial`, `app-ran-c`: GPREGRET = 0x4E and SYSRESETREQ enumerate the bootloader as the CDC-only device (its PID and
    the roster serial, one tty, no drive); `adafruit-nrfutil dfu genpkg --dev-type 0x0052` packages app C and `dfu
-   serial --singlebank` sends it ("Device programmed." required: it exits 0 on a failed upgrade); app C runs.
+   serial --singlebank` sends it ("Device programmed." required: it exits 0 on a failed upgrade); once the CDC device
+   left, app C runs.
 9. `update-base`: from the drive (re-entered through GPREGRET), the pinned release's update UF2 copied: the bootloader
    stages it at the top of the app region and the MBR copies it over itself; app C still runs, and re-entered, the
    drive names the release's version. `update`: the record's `update-*_nosd.uf2` the same way, back to the candidate's
