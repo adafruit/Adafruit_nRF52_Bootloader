@@ -8,6 +8,9 @@ the core's shared run rules. The core module is passed in, loaded through the ag
 
 prints one line per profile, in order: its name, then STEP when its battery has that step (hil.yml's plan); exit 2
 when no profile's battery has STEP."""
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import argparse
 import sys
 

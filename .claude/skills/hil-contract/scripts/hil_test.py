@@ -15,6 +15,9 @@ Exit: 0 pass (and cleaned up), 1 a step failed or the board did not run, 2 refus
 4 cleanup failed (run) or a command failed after touching the board (install, restore): a run's failure is logged in
 the board's cleanup log and its lock released (SKILL.md Recovery). One board per process (SKILL.md Reservation).
 """
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import argparse
 import contextlib
 import errno

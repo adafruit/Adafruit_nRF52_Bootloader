@@ -15,6 +15,9 @@ only.
   python3 .claude/skills/hil-contract/scripts/agentrc.py fetch   CI only: fetch the pin into lib/agentrc
   python3 .claude/skills/hil-contract/scripts/agentrc.py check   the selected agentrc's identity, as JSON
 """
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import ast
 import importlib.util
 import json

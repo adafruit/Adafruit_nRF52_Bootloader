@@ -10,6 +10,9 @@ value checked for form. Every check the battery makes of them before it takes th
 release package's content, in this process with limited CPU time and memory, which a hostile file can only end. The last
 stdout line is JSON; exit 2 when refused.
 """
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import argparse
 import json
 import re

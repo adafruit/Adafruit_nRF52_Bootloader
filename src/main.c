@@ -164,6 +164,7 @@ static void disable_softdevice(void) {
 //--------------------------------------------------------------------+
 //
 //--------------------------------------------------------------------+
+// fork HIL proof, not for merging
 int main(void) {
   // Populate Boot Address and MBR Param into MBR if not already
   // MBR_BOOTLOADER_ADDR/MBR_PARAM_PAGE_ADDR are used if available, else UICR registers are used
