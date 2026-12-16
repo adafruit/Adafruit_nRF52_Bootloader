@@ -62,6 +62,10 @@ init packet that names, since `adafruit-nrfutil` opens the names in a manifest u
 this checkout, so a fork that changes its USB identity, SoftDevice or linker script is refused or fails a step.
 `install` and `restore` never take such a build: recover a board from one of this repository.
 
+When the run ends, whatever its result, its run dir keeps only `hil.log`, `ops` and the report, so repeated fork runs
+do not fill the rig's disk; the firmware stays in the fork run's `hil-build` artifact. A run with a tool not proven
+ended keeps everything, since that tool may still use the copies, and so does one killed before its end.
+
 Admission checks the files, not what the code does: a fork's firmware runs unrestricted on the shared DK and can lock
 its debug port (Recovery, a locked debug port). On the host only the kernel, confined tools and the Python FAT reader
 parse what it serves over USB (Execution).

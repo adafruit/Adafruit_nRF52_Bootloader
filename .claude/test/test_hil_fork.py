@@ -53,7 +53,7 @@ def package(manifest=None, members=None):
     files = {'sd_bl.bin': b'xx', 'sd_bl.dat': b'x', 'manifest.json': json.dumps(doc), **(members or {})}
     for name, data in files.items():
       if data is not None:
-        z.writestr(name, data)
+        z.writestr(zipfile.ZipInfo(name), data)  # a fixed timestamp: the clock's can spell the payload's b'xx'
   return buf.getvalue()
 
 

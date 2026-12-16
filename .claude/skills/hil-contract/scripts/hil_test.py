@@ -1606,6 +1606,19 @@ def publish(result, run_dir, args, argv):
     result['reportError'] = f'report not published: {type(e).__name__}: {e}'
 
 
+def reclaim(run_dir):
+  """Removes all `run_dir` holds but hil.log and ops, which a later run may recheck (earlier_runs); '' or why not."""
+  try:
+    for p in run_dir.iterdir():
+      if p.is_dir() and p.name != 'ops':
+        shutil.rmtree(p)
+      elif p.is_file() and p.name != 'hil.log':
+        p.unlink()
+  except OSError as e:
+    return f'run dir not reclaimed: {type(e).__name__}: {e}'
+  return ''
+
+
 def cmd_run(args, argv):
   run_dir = Path(args.run_root or ROOT / 'cmake-build' / 'hil') / f'run-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}'
   run_dir.mkdir(parents=True)
@@ -1614,9 +1627,13 @@ def cmd_run(args, argv):
          'cleanup': {'pass': True, 'state': 'untouched'}}
   result = {'pass': False, 'caveat': '', 'results': [row], 'reportPath': str(run_dir / 'hil_report.json'),
             'uncovered': list(UNCOVERED)}
+  bat = None
 
   def finish(code):
     result['exitCode'] = code
+    # a tool not proven ended may still use the copies; a failed cleanup alone needs none of them
+    if args.firmware_only and not (bat and bat.tools.receipts):
+      note(row, 'detail', reclaim(run_dir))
     publish(result, run_dir, args, argv)
     print(json.dumps(result, sort_keys=True))
     return code

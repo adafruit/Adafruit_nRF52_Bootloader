@@ -1007,19 +1007,27 @@ class RunLock(PrivateLocks):
     self.helper.log_cleanup_failure('nrf52840dk', 'hil_test.py', detail='earlier run')
     (self.previous,) = self.helper.open_cleanup_failures('nrf52840dk')
 
-  def run_cmd(self, fail=None, restored=None, busy=(), lock_wait=0, dut=False):
+  def run_cmd(self, fail=None, restored=None, busy=(), lock_wait=0, dut=False, fork=False):
     """cmd_run with the battery raising `fail` after install touched the board (`fail(bat)` when callable, which
     touches it itself), then the restore returning `restored` (None: the real one); `busy` the probe users, or what
-    the check raises; `dut` the real dut_tools, else none."""
+    the check raises; `dut` the real dut_tools, else none; `fork` a --firmware-only run. `self.left`: what its run dir
+    holds at the end."""
     def battery(bat, base):
       if callable(fail):
         return fail(bat)
       bat.touched = True
       if fail:
         raise fail
+
+    def admit(record, board, roster, run_dir, *_, **__):
+      (run_dir / 'default').mkdir()
+      for name in ('default/merged.hex', 'base.uf2', 'hil.log'):
+        (run_dir / name).write_text('x')
+      return {'input': {'head': 'h'}}, {'sha256': {'merged': 'm'}}, {}
     restores = []
     patches = [mock.patch.object(ht, 'load_board', return_value=BOARD),
-               mock.patch.object(ht, 'admit', return_value=({'input': {'head': 'h'}}, {'sha256': {'merged': 'm'}}, {})),
+               mock.patch.object(ht, 'admit', admit),
+               mock.patch.object(ht, 'fork_build', return_value=contextlib.nullcontext(('r', 'b', Path('t')))),
                mock.patch.object(ht, 'facts', return_value={**FACTS, 'version': 'v', 'vid': 1, 'pid': 2}),
                mock.patch.object(ht, 'publish'),
                mock.patch.object(ht, 'admit_base', return_value={'version': 'v', 'file': 'f', 'sha256': 's'}),
@@ -1035,8 +1043,11 @@ class RunLock(PrivateLocks):
          contextlib.ExitStack() as stack:
       for patch in patches:
         stack.enter_context(patch)
-      code = ht.main(['run', '-b', 'pca10056', '--build-record', 'r', '--base-dir', d, '--run-root', d,
+      code = ht.main(['run', '-b', 'pca10056', '--build-record', 'r',
+                      *(['--firmware-only'] if fork else ['--base-dir', d]), '--run-root', d,
                       '--lock-wait', str(lock_wait), 'roster'])
+      (run_dir,) = Path(d).glob('run-*')
+      self.left = {p.name for p in run_dir.iterdir()}
     res = json.loads(out.getvalue().splitlines()[-1])
     return code, restores, res
 
@@ -1103,6 +1114,33 @@ class RunLock(PrivateLocks):
     code, _, res = self.run_cmd(not_ended)   # the real restore refuses to touch the board
     self.assertEqual((code, res['results'][0]['cleanup']['state']), (4, 'unknown'))
     self.assertEqual(self.new_events()[0]['receipts'], [{'token': 'r'}, {'unrecheckable': 'mcopy: cleanup unknown'}])
+
+  def test_a_fork_run_keeps_its_copies_only_for_a_tool_not_proven_ended(self):
+    def not_ended(bat):
+      bat.touched = True
+      bat.tools.receipts.append({'cmd': 'JLinkExe', 'cleanup': 'pending', 'receipt': {'token': 'r'}})
+      raise ht.NotEnded('JLinkExe: a tool is not proven ended')
+    kept, users = {'hil.log', 'ops'}, [{'pid': 123, 'cmd': 'JLinkExe -USB 1'}]
+    for name, code, kw in (('passed', 0, {'restored': {'pass': True, 'state': 'fixture running'}}),
+                           ('busy', 1, {'busy': users}),
+                           ('restore failed', 4, {'fail': dfu_fails, 'restored': {'pass': False, 'state': 'unknown'}})):
+      with self.subTest(name):
+        self.assertEqual(self.run_cmd(fork=True, **kw)[0], code)
+        self.assertEqual(self.left, kept)
+    with mock.patch.object(ht.Tools, 'prove_confinement', side_effect=ht.Refused('not confined')):
+      self.assertEqual(self.run_cmd(fork=True)[0], 2)
+    self.assertEqual(self.left, kept)
+    for name, kw in (('not proven ended', {'fail': not_ended, 'fork': True}),
+                     ('own build', {'restored': {'pass': True, 'state': 'fixture running'}})):
+      with self.subTest(name):
+        self.run_cmd(**kw)
+        self.assertLessEqual({'default', 'base.uf2', *kept}, self.left)
+
+  def test_a_run_dir_that_cannot_be_reclaimed_is_named_and_leaves_the_result(self):
+    with mock.patch.object(ht.shutil, 'rmtree', side_effect=OSError('busy')):
+      code, _, res = self.run_cmd(restored={'pass': True, 'state': 'fixture running'}, fork=True)
+    row = res['results'][0]
+    self.assertEqual((code, row['pass'], row['detail']), (0, True, 'run dir not reclaimed: OSError: busy'))
 
   def test_a_cleanup_log_that_cannot_be_written_is_reported_then_a_manual_restore_resolves(self):
     with mock.patch.object(self.helper, 'log_cleanup_failure', side_effect=OSError(28, 'No space left')):
