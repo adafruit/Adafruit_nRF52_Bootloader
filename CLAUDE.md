@@ -5,19 +5,19 @@ SoftDevice, on the boards under `src/boards/`.
 
 ## Working Rules
 
-- Worktrees: `git submodule update --init` (`lib/tinyusb`, `lib/nrfx`, `lib/uf2`, `lib/tinycrypt`); `--reference
-  <primary checkout>/<path>` borrows the primary checkout's objects.
+- Worktrees: `git submodule update --init`; `--reference <primary checkout>/<path>` borrows the primary checkout's
+  objects.
 - Code references: boot decisions and DFU entry (GPREGRET magic, double reset, app validity, SoftDevice handoff)
   `src/main.c`; UF2 drive `src/usb/uf2/ghostfat.c`, `src/usb/msc_uf2.c`, layout `src/usb/uf2/uf2cfg.h`; USB
   descriptors `src/usb/usb_desc.c`; flash writes `src/flash_nrf5x.c`; DFU packet validation and signed firmware
   `src/dfu_init.c`; serial and BLE DFU transports, settings and banks `lib/sdk11/components/libraries/bootloader_dfu/`;
-  boards `src/boards/<board>/` (`board.h`, `board.cmake`, `pinconfig.c`) and `src/boards/boards.c`; memory map
-  `linker/`; MBR and SoftDevices `lib/softdevice/`; build `CMakeLists.txt`, `cmake/`, and `Makefile`.
+  boards `src/boards/<board>/` and `src/boards/boards.c`; memory map `linker/`; MBR and SoftDevices
+  `lib/softdevice/`; build `CMakeLists.txt`, `cmake/`, and `Makefile`.
 
 ## Code Rules
 
-- Formatting follows `.clang-format`. Line endings are mixed (CRLF in `Makefile`, some `board.cmake`, the workflows);
-  keep each file's own.
+- Formatting follows `.clang-format`. Line endings are mixed: keep each file's own (`git ls-files --eol <path>` shows
+  it).
 - CMake is the build; the `Makefile` is a thin wrapper that configures and builds through it. A board override in
   `board.cmake` is guarded with `if (NOT DEFINED <VAR>)`, so `-D` wins.
 - The bootloader region is fixed by `linker/<mcu>.ld`; check `Memory region` usage in the build log after a change
@@ -31,9 +31,7 @@ SoftDevice, on the boards under `src/boards/`.
 
 - Agents, skills and workflows beyond this repo's `.claude/` come from [agentrc](https://github.com/hathach/agentrc);
   install it before agent work here. The scripts here load agentrc's shared scripts through
-  `.claude/skills/hil-contract/scripts/agentrc.py`: the installed agentrc (`${AGENTRC_DIR:-$HOME/.claude}`), or in
-  CI the commit `test/hil/agentrc.json` pins (`agentrc.py fetch`).
-- Skill script tests live in `.claude/test/test_*.py`; pre-commit runs them.
+  `.claude/skills/hil-contract/scripts/agentrc.py`.
 - Hardware diagnosis and repair use agentrc's `hw-debugger`; independent hardware claims and committed-fix
   validation use `hw-validator`; routine HIL runs use `hil-operator`, all orchestrated by `chief`.
 - Bootloader audit: the `code-audit` workflow with `dirs` (e.g. `src`, `src/usb`, `lib/sdk11/components/libraries/
