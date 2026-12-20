@@ -43,6 +43,7 @@ SoftDevice, on the boards under `src/boards/`.
   them via the read-doc skill; a lookup that cannot run is pending and its conclusion unverified (never a web or
   filesystem substitute); a missing erratum workaround is a finding`; `build and configuration: CMake and the
   Makefile wrapper, board overrides, feature flags`; `style: repo conventions and line endings`.
+- `pr-review` policy for this repo: `REVIEW.md`, read from the PR's base branch.
 
 ## Build and Validate
 
