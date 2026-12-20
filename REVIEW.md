@@ -20,12 +20,15 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 - An application start address inconsistent with the installed image layout, the supported no-SoftDevice path
   included.
 - A UF2 block written to flash before its magic, flags, family ID and address range are checked.
-- A DFU image (serial or BLE) activated before its init packet, CRC, signature (`SIGNED_FW`) and size are checked.
+- A DFU image (serial or BLE) activated before its init packet and size are checked, along with its CRC (without
+  `SIGNED_FW`) or its init-packet signature, image length and SHA-256 hash (with `SIGNED_FW`).
 - Code that behaves correctly for only some `MCU_VARIANT` (nrf52, nrf52833, nrf52840), such as shared code that
   depends on the USB stack, which the nrf52 build leaves out.
 - A value repeated across a board's files (MCU variant, USB VID/PID, flash and RAM size, UF2 family or board ID) that
   disagrees between them; USB fields apply only to USB-capable variants.
-- A new third-party board on Adafruit's VID `0x239A`; boards marked `// Shared VID/PID with ...` are legacy, not a
+- A board on a VID/PID not allocated to it: a third-party board on Adafruit's VID `0x239A`, or an Adafruit board whose
+  bootloader PID is not its row in `Production/usb_vid_pid.csv` of MBAdafruitBoards
+  (`~/code/adafruit/MBAdafruitBoards`), or that has no row; boards marked `// Shared VID/PID with ...` are legacy, not a
   template.
 - A linker MEMORY region that does not fit its MCU, overlaps another or disagrees with its counterpart define, if any,
   in `dfu_types.h`.
