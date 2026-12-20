@@ -46,9 +46,9 @@ defect.
 
 ## Leave to CI
 
-Do not repeat what CI and pre-commit already report (build, test, HIL, formatting, spelling and static-analysis
-failures); a cause you verified independently is still a finding. Report what they cannot see: what the HIL
-contract's Limits leave uncovered, a check that compiles but is wrong, and register use against the documents.
+Do not repeat what CI and pre-commit already report (build, test and HIL failures); a cause you verified independently
+is still a finding. Report what they cannot see: what the HIL contract's Limits leave uncovered, a check that compiles
+but is wrong, and register use against the documents.
 
 ## Limits
 
