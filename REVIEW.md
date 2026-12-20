@@ -26,10 +26,10 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
   depends on the USB stack, which the nrf52 build leaves out.
 - A value repeated across a board's files (MCU variant, USB VID/PID, flash and RAM size, UF2 family or board ID) that
   disagrees between them; USB fields apply only to USB-capable variants.
-- A board on a VID/PID not allocated to it: a third-party board on Adafruit's VID `0x239A`, or an Adafruit board whose
-  bootloader PID is not its row in `Production/usb_vid_pid.csv` of MBAdafruitBoards
-  (`~/code/adafruit/MBAdafruitBoards`), or that has no row; boards marked `// Shared VID/PID with ...` are legacy, not a
-  template.
+- A VID/PID the PR adds or changes on Adafruit's VID `0x239A` whose `USB_DESC_UF2_PID` is not the board's row in
+  `Production/usb_vid_pid.csv` of MBAdafruitBoards (`~/code/adafruit/MBAdafruitBoards`), or that has no row; a
+  third-party board without a row uses its own allocated VID/PID. Boards marked `// Shared VID/PID with ...` are
+  legacy, not a template.
 - A linker MEMORY region that does not fit its MCU, overlaps another or disagrees with its counterpart define, if any,
   in `dfu_types.h`.
 - A moved NOINIT, double-reset, MBR parameter or bootloader settings location.
