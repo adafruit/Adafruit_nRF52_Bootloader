@@ -15,7 +15,9 @@ then it has no `nrf52.reentry` and `run` refuses it.
    it must pass, with the drive found by that serial and `INFO_UF2.TXT` matching.
 4. Set `"nrf52": {"reentry": "gpregret", "selfUpdateBase": {"version", "file", "sha256"}}`, the base naming the
    newest release's `update-<board>_bootloader-<version>_nosd.uf2` and its sha256 (`gh release view <version> --json
-   assets`, then hashed after download), commit, rebuild the record, release the hold and run `run` twice, then
-   `run --fail-at copy` and `run --fail-at update-base` (cleanup passes, exit 1, board released).
-5. Hand back: run each other project's HIL on the board once (tinyusb's, the Arduino HILs' when their runners are idle)
-   and record their result with the commit that commissioned the entry.
+   assets`, then hashed after download), commit, rebuild the record, run `restore --under-hold`, which must
+   pass, and release the hold. Then run `run` twice for each profile (`scripts/hil_run_report.py profiles` lists them,
+   `--profile P`), then `run --fail-at copy` and `run --fail-at update-base` on `default` (cleanup passes, exit 1,
+   board released).
+5. Hand back: run each other project's HIL on the board once (tinyusb's, the nRF52 Arduino core's when its runner is
+   idle) and record their result with the commit that commissioned the entry.
