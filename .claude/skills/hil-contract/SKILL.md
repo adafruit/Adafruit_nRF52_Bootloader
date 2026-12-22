@@ -301,9 +301,11 @@ retries a fail once per `hil` Caller rules.
   `JLinkExe`, `mcopy`, `adafruit-nrfutil` or `hil_test.py` child of it is left on the host, a passing `restore`
   resolves it; a tool that never ends (D state) goes to `usb-kernel-recover`. A receipt in
   another user's run dir rechecks `done` only for that user, so only that user's restore resolves it. An
-  `unrecheckable` entry (a tool that left no receipt, an operation whose files are missing or unreadable) never
-  rechecks `done`, so no restore closes its failure: report it. Closing it, `hil_lock.py resolve nrf52840dk
-  <failure-id> --reason TEXT` (`hil`, Board locks), is the human's.
+  `unrecheckable` entry in a failure's logged receipts (a tool that left no receipt) never rechecks `done`, so no
+  restore closes that failure: report it. A killed run's (an operation whose files are missing or unreadable) is not
+  logged but rebuilt from its `ops` as each command starts, so a later passing `restore` closes the failure if every
+  operation there then rechecks `done`; report one that stays open. Closing either with `hil_lock.py resolve nrf52840dk
+  <failure-id> --reason TEXT` (`hil`, Board locks) is the human's.
 - `usb-kernel-recover`: a dispatch reaches rung 1 only, a reset of the DK through its own probe. This contract performs
   no rig-wide operation (a hub-port or root-port cycle, a hub reconfigure, a controller rebind); what rung 1 does not
   clear is the human's.
