@@ -12,15 +12,16 @@ contract under agentrc's `hil` skill, which is read first.
 ## Hosts/rosters
 
 - One host: the ci.lan rig (`hostname` `ci`), roster `test/hil/ci.json`, the only tracked roster. A bench may keep an
-  untracked `test/hil/local.json` (`.gitignore`) of the boards attached there; elsewhere a run fails at `install`,
-  where no probe with the roster's serial is found, before anything is written.
+  untracked `test/hil/local.json` (`.gitignore`) of the boards attached there. Start a run only on the host the
+  board's probe is attached to: without that probe `install` writes nothing, yet the run still tries its restore, which
+  fails too, and it exits 4 with a failed cleanup logged on that host.
 - An entry: `name` the bootloader's board (`src/boards/<name>/`), `uid` the bootloader's USB serial (FICR DEVICEID as
   16 hex digits, `src/usb/usb_desc.c`), `probe` the J-Link serial registered in agentrc's board registry, which gives
   the flasher (`-device nrf52840_xxaa`) and the lock name, and once commissioned (`commissioning.md`)
   `nrf52.reentry` (`gpregret`) and `nrf52.selfUpdateBase`, the `{version, file, sha256}` of a released
   `update-<board>_bootloader-<version>_nosd.uf2`. `run` refuses an entry without them.
-- The DK (`pca10056`, probe 683944004, lock `nrf52840dk`) is shared with tinyusb, Adafruit TinyUSB Arduino and the
-  Adafruit nRF52 Arduino core, each taking the same lock.
+- The DK (`pca10056`, probe 683944004, lock `nrf52840dk`) is shared with tinyusb (`test/hil/tinyusb.json`) and the
+  Adafruit nRF52 Arduino core (`test/hil/ci.json`), each taking the same lock.
 
 ## Selection
 
@@ -71,6 +72,10 @@ its debug port (Recovery, a locked debug port). On the host only the kernel, con
 parse what it serves over USB (Execution).
 
 ## Execution
+
+ci.lan has no toolchain to build the record, and this contract has no remote driver, so CI (below) is the normal route
+there: an agent not given a prepared ci.lan checkout, with the record, its artifacts, `lib/nrfx` and the
+`selfUpdateBase` file, returns the board not-run.
 
 On the rig, from a clean checkout at the record's HEAD (exit 2 otherwise):
 
@@ -242,26 +247,29 @@ harness or of the sources the facts come from, which was not used: test those fr
 - Manual sessions (commissioning, debugging) hold first, then work under the hold:
 
 ```bash
-python3 ~/.claude/skills/hil/scripts/hil_lock.py hold nrf52840dk --reason <reason>   # foreground; or under nohup
+# hold returns once held (exit 0); the holder is detached
+python3 ~/.claude/skills/hil/scripts/hil_lock.py hold nrf52840dk --reason <reason>
 python3 .claude/skills/hil-contract/scripts/hil_test.py install|restore -b pca10056 \
   --build-record cmake-build/pca10056.hil.json --under-hold <reason> test/hil/ci.json
 python3 ~/.claude/skills/hil/scripts/hil_lock.py release nrf52840dk
 ```
 
   `install` writes the candidate and checks its drive; `restore` is the cleanup below, and once it passes marks
-  restored the board's open failed cleanups whose receipts recheck `done`. Release only after a passing `restore`.
+  restored the board's open failed cleanups whose receipts recheck `done`. Release only after a `restore`
+  that passed, or whose failure was logged (below).
   Each command first takes the board's session mutex (`hil_lock.session_mutex`), before it checks the hold, so a
   second command under the same hold refuses while one runs; a run's own lock (a protected record) is no hold to work
   under. Then the busy check above refuses a busy or undecidable probe or a tool of an earlier run still running. Each
   refusal exits 2 before any tool.
   Neither ever ends the hold: a failed `restore`, or a tool not proven ended, is logged in the board's cleanup log
-  (`log_cleanup_failure`, `failureLogged`) and exits 4, the hold staying the caller's.
+  (`log_cleanup_failure`) and exits 4. With `failureLogged` true the caller releases the hold and reports it; otherwise
+  it first logs the failure itself (`hil` Board locks).
 - Cleanup (`cleanup` in the row): untouched when nothing was written; otherwise the candidate installed again and a
   benign generated app copied through it and proven running (`fixture running`). A failed step, an unexpected error
   inside a step or a failed check is restored the same way; an interrupt, a tool not proven ended or a failed restore
   leaves `unknown`, logged in the board's cleanup log with the lock released (exit 4). The board is then left with MBR,
-  SoftDevice, the candidate bootloader, UICR pointing at it, and that app: tinyusb and the Arduino HILs flash their
-  own images over it (the nRF52 Arduino core's base check rewrites MBR, SoftDevice, bootloader and settings).
+  SoftDevice, the candidate bootloader, UICR pointing at it, and that app: tinyusb and the nRF52 Arduino core flash
+  their own images over it (the core's base check rewrites MBR, SoftDevice, bootloader and settings).
 
 ## Results
 
@@ -291,11 +299,20 @@ retries a fail once per `hil` Caller rules.
   recheck `done`; to restore without a run, hold, `restore --under-hold`, release (Reservation). A failure that stays
   open (`restoredNote`) names a tool not proven ended (a killed run's: an operation in its run dir's `ops`): once no
   `JLinkExe`, `mcopy`, `adafruit-nrfutil` or `hil_test.py` child of it is left on the host, a passing `restore`
-  resolves it; a tool that never ends (D state) is `usb-kernel-recover`'s, then the human's. A receipt in another
-  user's run dir rechecks `done` only for that user, so only that user's restore resolves it.
+  resolves it; a tool that never ends (D state) goes to `usb-kernel-recover`. A receipt in
+  another user's run dir rechecks `done` only for that user, so only that user's restore resolves it. An
+  `unrecheckable` entry in a failure's logged receipts (a tool that left no receipt) never rechecks `done`, so no
+  restore closes that failure: report it. A killed run's (an operation whose files are missing or unreadable) is not
+  logged but rebuilt from its `ops` as each command starts, so a later passing `restore` closes the failure if every
+  operation there then rechecks `done`; report one that stays open. Closing either with `hil_lock.py resolve nrf52840dk
+  <failure-id> --reason TEXT` (`hil`, Board locks) is the human's.
+- `usb-kernel-recover`: a dispatch reaches rung 1 only, a reset of the DK through its own probe. This contract performs
+  no rig-wide operation (a hub-port or root-port cycle, a hub reconfigure, a controller rebind); what rung 1 does not
+  clear is the human's.
 - `recoveryBlocker`: an older helper's cleanup holder still holds the lock (`hil_lock.py status` shows `role:
   cleanup-holder` and its pid) and never frees on its own. Once no tool of its run is left on the host, a
-  `hw-validator` or the human runs, with that run's record or one rebuilt on a known-good clean HEAD:
+  separate `hil-operator` recovery dispatch (`hil` Board locks) carrying the failed run's report, or the
+  human, runs, with that run's record or one rebuilt on a known-good clean HEAD:
 
   ```bash
   python3 .claude/skills/hil-contract/scripts/hil_test.py restore -b pca10056 --build-record <record> \
@@ -308,7 +325,7 @@ retries a fail once per `hil` Caller rules.
 - `occupiedBy`: the busy check found a process using the board's probe (its `pid` and `cmd`); nothing was touched or
   logged. Never kill it: find whose it is (`ps -o user,pid,args -p <pid>`) and retry once it ended. A refusal naming
   `ProbeCheckInconclusive` says what the check could not read.
-- A J-Link that no longer connects: agentrc's `usb-kernel-recover` rungs, then the registry's `flasher_recover`
+- A J-Link that no longer connects: agentrc's `usb-kernel-recover` with the registry's `flasher_recover`
   (openocd `nrf52.cfg`). An APPROTECT recover is never automatic.
 - A locked debug port: firmware can write UICR.APPROTECT, and from the next reset access port protection blocks the
   debugger from every CPU register and memory address (nRF52840 PS v1.7 4.8.2), so `install` and `restore` cannot
@@ -330,4 +347,6 @@ retries a fail once per `hil` Caller rules.
   BLE OTA, another SoftDevice version than the build's, copying a different SoftDevice or bootloader through serial
   DFU, and a SoftDevice or bootloader update on a dual-bank or SIGNED_FW build.
 - `INFO_UF2.TXT` is checked by its lines, not the drive's other files; `CURRENT.UF2` only over the app's span.
+- Known intermittent, cause unknown (#418): a UF2 copy step fails with `flush failed`, `errno` `ENOMEDIUM`. Judge and
+  retry it like any other failure (Results); the caller's report names #418.
 - Commissioning: `commissioning.md`.
