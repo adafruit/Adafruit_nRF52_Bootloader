@@ -418,7 +418,9 @@ static bool block_affects_app(UF2_Block const *bl, WriteState *state)
     memcpy(sd_info, bl->data, sizeof(sd_info));
 
     state->has_sd_info = true;
-    return _app_start != ((sd_info[1] == SD_MAGIC_NUMBER) ? sd_info[2] : MBR_SIZE);
+    // Without a SoftDevice installed, the application itself covers this address
+    return (bl->targetAddr >= _app_start) ||
+           (_app_start != ((sd_info[1] == SD_MAGIC_NUMBER) ? sd_info[2] : MBR_SIZE));
   }
 
   return (bl->targetAddr >= _app_start) ||
@@ -646,9 +648,14 @@ int write_block (uint32_t block_no, uint8_t *data, WriteState *state)
           state->aborted = true;
         }
 
+        // A serial DFU cut since uf2_init() leaves this code, which no UF2 block writes
+        bootloader_settings_t const *settings;
+        bootloader_util_settings_get(&settings);
+        bool const was_incomplete = _app_was_incomplete || (settings->bank_0 == BANK_INVALID_APP);
+
         // A SoftDevice alone cannot validate an application that was incomplete before, or whose start it moves
         if ( !state->update_bootloader && (state->lastAppAddr < DFU_BANK_0_REGION_START) &&
-             (_app_was_incomplete || (_app_start != DFU_BANK_0_REGION_START)) )
+             (was_incomplete || (_app_start != DFU_BANK_0_REGION_START)) )
         {
           state->aborted = true;
         }
