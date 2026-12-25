@@ -33,6 +33,7 @@
   */
 typedef enum
 {
+    BANK_UPDATING    = 0x00,    /**< Being overwritten in place: written over any other code without a page erase. */
     BANK_VALID_APP   = 0x01,
     BANK_VALID_SD    = 0xA5,
     BANK_VALID_BOOT  = 0xAA,

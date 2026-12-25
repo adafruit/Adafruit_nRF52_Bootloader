@@ -52,7 +52,9 @@ SOFTWARE.
 typedef struct {
     uint32_t numBlocks;
     uint32_t numWritten;
+    uint32_t lastAppAddr;     // highest address of an app family block
 
+    bool has_sd_info;         // if the SoftDevice info has arrived
     bool aborted;             // aborting update and reset
     bool update_bootloader;   // if updating bootloader (else app)
     bool has_uicr;            // if containing uicr data

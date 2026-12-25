@@ -21,6 +21,7 @@
 #ifndef BOOTLOADER_SETTINGS_H__
 #define BOOTLOADER_SETTINGS_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "bootloader_types.h"
 
@@ -29,6 +30,20 @@
  * @param[out] pp_bootloader_settings Bootloader settings. 
  */
 void bootloader_util_settings_get(const bootloader_settings_t ** pp_bootloader_settings);
+
+/**@brief Function for marking bank 0 invalid until the settings are saved again.
+ *
+ * @param[in] app_changed The application may be left incomplete: it is about to change, or a new SoftDevice
+ *                        moves its start.
+ *
+ * @note Writes flash through the NVMC: not while the SoftDevice is enabled.
+ */
+void bootloader_util_bank_0_invalidate(bool app_changed);
+
+/**@brief Function for checking if the application was left incomplete, so that only a transfer containing
+ *        it can make bank 0 valid.
+ */
+bool bootloader_util_app_is_incomplete(void);
 
 #endif // BOOTLOADER_SETTINGS_H__
 

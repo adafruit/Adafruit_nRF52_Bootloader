@@ -40,6 +40,33 @@ void bootloader_util_settings_get(const bootloader_settings_t ** pp_bootloader_s
     *pp_bootloader_settings = p_bootloader_settings;
 }
 
+// Word after the settings, erased with their page: cleared once the application may be incomplete
+#define APP_INCOMPLETE_ADDRESS    (BOOTLOADER_SETTINGS_ADDRESS + sizeof(bootloader_settings_t))
+
+static uint32_t bank_0_code(void)
+{
+  return ((bootloader_settings_t const *) m_boot_settings)->bank_0;
+}
+
+bool bootloader_util_app_is_incomplete(void)
+{
+  return (bank_0_code() == BANK_INVALID_APP) || (*(uint32_t const *) APP_INCOMPLETE_ADDRESS == 0);
+}
+
+void bootloader_util_bank_0_invalidate(bool app_changed)
+{
+  // Only clears bits: a page erase would cost endurance and, cut by a power loss, leave the settings undefined
+  if ((bank_0_code() != BANK_UPDATING) && (bank_0_code() != BANK_INVALID_APP))
+  {
+    nrfx_nvmc_word_write(BOOTLOADER_SETTINGS_ADDRESS, BANK_UPDATING);
+  }
+
+  if (app_changed && !bootloader_util_app_is_incomplete())
+  {
+    nrfx_nvmc_word_write(APP_INCOMPLETE_ADDRESS, 0);
+  }
+}
+
 void bootloader_mbr_addrs_populate(void)
 {
 #if defined(__GNUC__) && (__GNUC__ >= 12)

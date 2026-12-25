@@ -545,53 +545,121 @@ class BatteryRun(unittest.TestCase):
                              ('pulse', [150]), ('drive',)])
     self.assertEqual(ev['inWindow']['info'], ['UF2 Bootloader x'])
 
-  def interrupted(self, third=None, settings=0x0000_0001):
+  def interrupted(self, third=None, settings=0x0000_0000, after_softdevice=0x0000_0000, cleared=(),
+                  broken=1, reset_at=3, back=(), infos=()):
     """Battery.interrupted with the probe and drive mocked: the first J-Link session reads `settings` back, and the
-    third page's first 16 bytes as `third`, by default bytes D does not hold there."""
+    third page's first 16 bytes as `third`, by default bytes D does not hold there; the last but one, after the
+    SoftDevice alone, reads the settings as `after_softdevice`. RESETREAS is modelled, RESETPIN and SREQ set at first;
+    its read-back after the clear is `cleared`'s one value when given (None: no read). Of the reads after the
+    SoftDevice's copy the first `broken` give nothing, and the bootloader has reset by the `reset_at`th (None: never).
+    `back`, `infos`: what the INFO_UF2.TXT reads after the J-Link reset, and after that copy, raise in turn before one
+    succeeds. The drive is never seen absent."""
     bat, copies, sessions, calls = self.battery(), [], [], []
+    softdevice = Path(bat.dir) / 'run-00001000.bin'
+    softdevice.write_bytes(b's' * 700)
+    bat.f = {**bat.f, 'runs': [(0, '/w/run-00000000.bin'), (ht.MBR_SIZE, str(softdevice))]}
     nonce = b'd' * 16
     fx = ht.fixture(FACTS, nonce, pattern=3 * ht.PAGE)
     words = third if third is not None else fx['image'][2 * ht.PAGE:2 * ht.PAGE + 16][::-1]
     third_addr = FACTS['appStart'] + 2 * ht.PAGE
+    back, infos, elapsed = list(back), list(infos), [0.0]
+    reas, polls = ht.RESETREAS_SREQ | 1, 0
+    clock = mock.Mock(monotonic=lambda: elapsed[0], sleep=lambda s: elapsed.__setitem__(0, elapsed[0] + s))
 
-    def session(cmds):
+    def resetreas(cmds):
+      nonlocal reas, polls
+      if cmds[0].startswith('w4'):
+        reas &= ~int(cmds[0].split()[2], 16)
+        return cleared[0] if cleared else reas
+      polls += 1
+      if polls == reset_at:
+        reas |= ht.RESETREAS_SREQ
+        if reas & 1:   # lib/nrfx/mdk/system_nrf52840.c SystemInit, erratum 136: RESETPIN set clears the others
+          reas = 1
+      return None if polls <= broken else reas
+
+    def session(cmds, judge=True):
+      if any(f'{ht.RESETREAS:08X}' in c for c in cmds):
+        calls.append(('reas', cmds, judge))
+        value = resetreas(cmds)
+        return '' if value is None else mem32_line(ht.RESETREAS, value)
       sessions.append(cmds)
       calls.append('probe')
-      return mem32_line(ht.BOOTLOADER_SETTINGS, settings) + mem32_line(third_addr, words)
+      now = settings if len(sessions) == 1 else after_softdevice
+      return mem32_line(ht.BOOTLOADER_SETTINGS, now) + mem32_line(third_addr, words)
+
+    def info(dev):
+      calls.append('info')
+      if failing := infos if 'send' in calls else back:
+        raise failing.pop(0)
+      return []
+
+    def send(dev, uf2, d):
+      copies.append((len(uf2), 'reset'))
+      calls.append('send')
+      return {}
 
     def copy(dev, uf2, d, leaves=True):
       copies.append((len(uf2), leaves))
       calls.append('copy')
       return {}
-    with mock.patch.object(bat.probe, 'reenter', side_effect=lambda: calls.append('enter') or {}), \
+    with mock.patch.object(ht, 'time', clock), \
+         mock.patch.object(bat.probe, 'reenter', side_effect=lambda: calls.append('enter') or {}), \
          mock.patch.object(bat.probe, 'session', side_effect=session), \
          mock.patch.object(bat.drive, 'wait', return_value='/dev/sdz'), \
+         mock.patch.object(bat.drive, 'info', side_effect=info), \
          mock.patch.object(bat.drive, 'copy', side_effect=copy), \
-         mock.patch.object(bat.drive, 'absent', return_value=True), \
+         mock.patch.object(bat.drive, 'send', side_effect=send), \
+         mock.patch.object(bat.drive, 'absent', return_value=False), \
          mock.patch.object(bat, 'app_ran', side_effect=lambda n: calls.append(('app', n)) or {}):
       ev = bat.interrupted(nonce)
     return ev, copies, sessions, fx, calls
 
-  def test_interrupted_reads_back_two_pages_runs_the_mixed_image_then_copies_whole(self):
+  def test_interrupted_reads_back_two_pages_returns_to_dfu_then_copies_whole(self):
     ev, copies, sessions, fx, calls = self.interrupted()
     nonce = b'd' * 16
-    self.assertEqual(calls, ['enter', 'copy', 'probe', ('app', nonce), 'enter', 'copy', 'probe', ('app', nonce)])
-    self.assertEqual(copies, [(33 * 512, False), (len(fx['image']) * 2, True)])
+    read = f'mem32 {ht.RESETREAS:08X} 1'
+    cleared, polled = ('reas', [f'w4 {ht.RESETREAS:08X} FFFFFFFF', read], True), ('reas', [read], False)
+    self.assertEqual(calls, ['enter', 'copy', 'probe', 'info', cleared, 'send', polled, polled, polled, 'info', 'probe',
+                             'copy', 'probe', ('app', nonce)])
+    self.assertEqual(copies, [(33 * 512, False), (3 * 512, 'reset'), (len(fx['image']) * 2, True)])
+    self.assertEqual(ev['softdevice']['resetreas'], '00000004')
     cmds = sessions[0]
     self.assertEqual((cmds[0], cmds[-2:]), ('h', ['r', 'g']))
     verify = next(c for c in cmds if c.startswith('verifybin'))
     self.assertTrue(verify.endswith(f'{FACTS["appStart"]:08X}'))
     self.assertEqual(Path(verify.split()[1]).read_bytes(), fx['image'][:2 * ht.PAGE])
-    self.assertEqual(Path(sessions[1][1].split()[1]).read_bytes(), fx['image'])
-    self.assertEqual(ev['bank0'], {'state': 1, 'crc': 0})
+    self.assertEqual(Path(sessions[2][1].split()[1]).read_bytes(), fx['image'])
+    self.assertEqual(ev['bank0'], {'state': 0, 'crc': 0})
 
   def test_interrupted_refuses_a_whole_third_page_or_another_bank_state(self):
     fx = ht.fixture(FACTS, b'd' * 16, pattern=3 * ht.PAGE)
     with self.assertRaisesRegex(ht.StepFail, 'not cut short'):
       self.interrupted(third=fx['image'][2 * ht.PAGE:2 * ht.PAGE + 16])
-    for settings in (0x0000_00FF, 0x1234_0001):
-      with self.subTest(settings=hex(settings)), self.assertRaisesRegex(ht.StepFail, 'without a CRC'):
+    for settings in (0x0000_0001, 0x0000_00FF, 0x1234_0000):
+      with self.subTest(settings=hex(settings)), self.assertRaisesRegex(ht.StepFail, 'not marked updating'):
         self.interrupted(settings=settings)
+    with self.assertRaisesRegex(ht.StepFail, 'a SoftDevice alone'):
+      self.interrupted(after_softdevice=0x0000_0001)
+
+  def test_interrupted_needs_the_reset_after_the_softdevice_from_resetreas(self):
+    for cleared in (0x0000_0001, 0x0000_0005, None):
+      with self.subTest(cleared=cleared), self.assertRaisesRegex(ht.StepFail, 'RESETREAS did not clear'):
+        self.interrupted(cleared=[cleared])
+    for never in ({'reset_at': None}, {'broken': 999}):
+      with self.subTest(never), self.assertRaisesRegex(ht.StepFail, r'reset after the copy \(RESETREAS.SREQ\) not'):
+        self.interrupted(**never)
+
+  def test_interrupted_takes_the_drive_once_the_rebooted_bootloader_answers(self):
+    for reads, counts in (('back', (3, 1)), ('infos', (1, 3))):
+      with self.subTest(reads):
+        calls = self.interrupted(**{reads: [ht.StepFail('reading INFO_UF2.TXT failed')] * 2})[-1]
+        sent = calls.index('send')
+        self.assertEqual((calls[:sent].count('info'), calls[sent:].count('info')), counts)
+        with self.assertRaisesRegex(ht.StepFail, 'reading INFO_UF2.TXT failed'):
+          self.interrupted(**{reads: [ht.StepFail('reading INFO_UF2.TXT failed')] * 999})
+        with self.assertRaises(ht.NotEnded):   # the board is not touched again
+          self.interrupted(**{reads: [ht.NotEnded('a tool is not proven ended')]})
 
   def test_softdevice_sends_the_release_package_then_verifies_every_run(self):
     bat = self.battery()

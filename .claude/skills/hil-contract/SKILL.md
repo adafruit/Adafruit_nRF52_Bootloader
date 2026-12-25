@@ -121,10 +121,15 @@ from its own evidence:
 10. `interrupted`: an interrupted UF2 transfer. From the drive, app D, three flash pages and more (nRF52840 PS v1.7
    4.2.2: 4 kB pages), is copied only up to the first block of its third page; the drive stays, the bootloader having
    written a page only once the transfer moved past it (`src/flash_nrf5x.c`). J-Link reads the bootloader settings
-   (`0xFF000`) and D's first two pages back (`verifybin`) and not its third, then resets. The outcome: bank 0 stays
-   valid with CRC 0, which no transport computes (`m_image_crc` in `dfu_single_bank.c`, `src/usb/msc_uf2.c`), so
-   `bootloader_app_is_valid` checks nothing and the bootloader starts the mixed image; D's vectors and code lie in its
-   first page, so D runs. Then the whole of D, copied through the re-entered drive, verifies and runs.
+   (`0xFF000`) and D's first two pages back (`verifybin`) and not its third, then resets. The outcome: bank 0 reads
+   `BANK_UPDATING` (`0x00`), cleared before the first page changed (`write_block` in `src/usb/uf2/ghostfat.c`), so
+   `bootloader_app_is_valid` refuses the mixed image and the drive comes back by itself, `INFO_UF2.TXT` as in `dfu`.
+   A UF2 of the installed SoftDevice alone, copied next, completes and resets but leaves bank 0 so
+   (`bootloader_util_app_is_incomplete`), and the drive comes back again. J-Link proves that reset, since the kernel can
+   keep the USB device through it: RESETREAS `SREQ` set after the copy, then `INFO_UF2.TXT` read from the drive. All of
+   RESETREAS is cleared before the copy (PS v1.7 5.3.7.11): while `RESETPIN` is still set from `double-reset`, the
+   errata [136] workaround in the bootloader's `SystemInit` (`lib/nrfx/mdk/system_nrf52840.c`) clears every other bit
+   at startup, `SREQ` included. Then the whole of D, copied through that drive, verifies and runs.
 11. `softdevice`: a same-image transfer and validation. The record's release package (`genpkg --softdevice
    --bootloader`: the installed S140 6.1.1 and the candidate; no other SoftDevice is documented for a 6.1.1 build)
    through CDC-only serial DFU. The bootloader erases the app region to receive them; on the next boot
@@ -340,7 +345,7 @@ retries a fail once per `hil` Caller rules.
 
 - Covered: the nRF52840 with S140 6.1.1 on the DK, UF2 DFU end to end, GPREGRET entry (UF2 and CDC-only) and
   readback, a double reset on the reset pin, CDC serial DFU of an app, bootloader self-update from the pinned release
-  and back, an interrupted UF2 transfer (the bootloader starts the partly written image), a same-image SoftDevice and
+  and back, an interrupted UF2 transfer (the bootloader stays in DFU), a same-image SoftDevice and
   bootloader transfer and validation through the release package; on a dual-bank build an app's serial DFU, a refused
   and an interrupted one; on a SIGNED_FW build a signed app and the refusal of unsigned, wrong-key and tampered
   packages. Uncovered, named pending in every report that needs them: nRF52832 (serial DFU only, no USB), nRF52833,
