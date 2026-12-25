@@ -899,13 +899,15 @@ class Drive:
     if code:
       raise StepFail('mcopy failed', {'tail': out.strip().splitlines()[-5:]})
     code, res = self.tools.child_json(['flush', '--dev', dev], CHILD_TIMEOUT, 'flush')
-    if code not in (0, FLUSH_GONE):
+    # ENOMEDIUM also comes from a drive that is still there but no longer answers: a failure when it must stay
+    if code not in (0, FLUSH_GONE) or not leaves and (res or {}).get('errno') == 'ENOMEDIUM':
       raise StepFail('flush failed', {'result': res})
+    ev = {'flush': 'flushed'} if code == 0 else {'flush': 'device gone before flush', 'gone': res}
     if not leaves:
       stays_away(self.absent, QUIET, 'the drive left after a copy it cannot complete')
-      return {'flush': 'flushed' if code == 0 else 'device gone before flush', 'stayed': QUIET}
+      return {**ev, 'stayed': QUIET}
     wait_for(self.absent, LEAVE_TIMEOUT, 'the drive leaving after the copy')
-    return {'flush': 'flushed' if code == 0 else 'device gone before flush'}
+    return ev
 
 
 # ------------------------------------------------------------------ the battery
@@ -1860,12 +1862,13 @@ def flush_main(args):
   try:
     fd = os.open(args.dev, os.O_RDONLY)
   except OSError as e:
-    print(json.dumps({'ok': False, 'errno': errno.errorcode.get(e.errno)}))
-    return FLUSH_GONE if e.errno in (errno.ENOENT, errno.ENXIO, errno.ENODEV) else 1
+    print(json.dumps({'ok': False, 'op': 'open', 'errno': errno.errorcode.get(e.errno)}))
+    # ENOMEDIUM: how Linux 6.12 reports a drive that is leaving; not proof of it, the caller still waits for that
+    return FLUSH_GONE if e.errno in (errno.ENOENT, errno.ENXIO, errno.ENODEV, errno.ENOMEDIUM) else 1
   try:
     os.fsync(fd)
   except OSError as e:
-    print(json.dumps({'ok': False, 'errno': errno.errorcode.get(e.errno)}))
+    print(json.dumps({'ok': False, 'op': 'fsync', 'errno': errno.errorcode.get(e.errno)}))
     return FLUSH_GONE if e.errno in (errno.ENODEV, errno.EIO) else 1
   finally:
     os.close(fd)

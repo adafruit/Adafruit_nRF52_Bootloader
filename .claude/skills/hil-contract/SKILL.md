@@ -347,6 +347,4 @@ retries a fail once per `hil` Caller rules.
   BLE OTA, another SoftDevice version than the build's, copying a different SoftDevice or bootloader through serial
   DFU, and a SoftDevice or bootloader update on a dual-bank or SIGNED_FW build.
 - `INFO_UF2.TXT` is checked by its lines, not the drive's other files; `CURRENT.UF2` only over the app's span.
-- Known intermittent, cause unknown (#418): a UF2 copy step fails with `flush failed`, `errno` `ENOMEDIUM`. Judge and
-  retry it like any other failure (Results); the caller's report names #418.
 - Commissioning: `commissioning.md`.
