@@ -545,10 +545,14 @@ class BatteryRun(unittest.TestCase):
                              ('pulse', [150]), ('drive',)])
     self.assertEqual(ev['inWindow']['info'], ['UF2 Bootloader x'])
 
-  def interrupted(self, third=None, settings=0x0000_0001):
+  def interrupted(self, third=None, settings=0x0000_0000, after_softdevice=0x0000_0000):
     """Battery.interrupted with the probe and drive mocked: the first J-Link session reads `settings` back, and the
-    third page's first 16 bytes as `third`, by default bytes D does not hold there."""
+    third page's first 16 bytes as `third`, by default bytes D does not hold there; the second, after the SoftDevice
+    alone, reads the settings as `after_softdevice`."""
     bat, copies, sessions, calls = self.battery(), [], [], []
+    softdevice = Path(bat.dir) / 'run-00001000.bin'
+    softdevice.write_bytes(b's' * 700)
+    bat.f = {**bat.f, 'runs': [(0, '/w/run-00000000.bin'), (ht.MBR_SIZE, str(softdevice))]}
     nonce = b'd' * 16
     fx = ht.fixture(FACTS, nonce, pattern=3 * ht.PAGE)
     words = third if third is not None else fx['image'][2 * ht.PAGE:2 * ht.PAGE + 16][::-1]
@@ -557,7 +561,8 @@ class BatteryRun(unittest.TestCase):
     def session(cmds):
       sessions.append(cmds)
       calls.append('probe')
-      return mem32_line(ht.BOOTLOADER_SETTINGS, settings) + mem32_line(third_addr, words)
+      now = settings if len(sessions) == 1 else after_softdevice
+      return mem32_line(ht.BOOTLOADER_SETTINGS, now) + mem32_line(third_addr, words)
 
     def copy(dev, uf2, d, leaves=True):
       copies.append((len(uf2), leaves))
@@ -566,32 +571,35 @@ class BatteryRun(unittest.TestCase):
     with mock.patch.object(bat.probe, 'reenter', side_effect=lambda: calls.append('enter') or {}), \
          mock.patch.object(bat.probe, 'session', side_effect=session), \
          mock.patch.object(bat.drive, 'wait', return_value='/dev/sdz'), \
+         mock.patch.object(bat.drive, 'info', side_effect=lambda dev: calls.append('info') or []), \
          mock.patch.object(bat.drive, 'copy', side_effect=copy), \
          mock.patch.object(bat.drive, 'absent', return_value=True), \
          mock.patch.object(bat, 'app_ran', side_effect=lambda n: calls.append(('app', n)) or {}):
       ev = bat.interrupted(nonce)
     return ev, copies, sessions, fx, calls
 
-  def test_interrupted_reads_back_two_pages_runs_the_mixed_image_then_copies_whole(self):
+  def test_interrupted_reads_back_two_pages_returns_to_dfu_then_copies_whole(self):
     ev, copies, sessions, fx, calls = self.interrupted()
     nonce = b'd' * 16
-    self.assertEqual(calls, ['enter', 'copy', 'probe', ('app', nonce), 'enter', 'copy', 'probe', ('app', nonce)])
-    self.assertEqual(copies, [(33 * 512, False), (len(fx['image']) * 2, True)])
+    self.assertEqual(calls, ['enter', 'copy', 'probe', 'info', 'copy', 'probe', 'copy', 'probe', ('app', nonce)])
+    self.assertEqual(copies, [(33 * 512, False), (3 * 512, True), (len(fx['image']) * 2, True)])
     cmds = sessions[0]
     self.assertEqual((cmds[0], cmds[-2:]), ('h', ['r', 'g']))
     verify = next(c for c in cmds if c.startswith('verifybin'))
     self.assertTrue(verify.endswith(f'{FACTS["appStart"]:08X}'))
     self.assertEqual(Path(verify.split()[1]).read_bytes(), fx['image'][:2 * ht.PAGE])
-    self.assertEqual(Path(sessions[1][1].split()[1]).read_bytes(), fx['image'])
-    self.assertEqual(ev['bank0'], {'state': 1, 'crc': 0})
+    self.assertEqual(Path(sessions[2][1].split()[1]).read_bytes(), fx['image'])
+    self.assertEqual(ev['bank0'], {'state': 0, 'crc': 0})
 
   def test_interrupted_refuses_a_whole_third_page_or_another_bank_state(self):
     fx = ht.fixture(FACTS, b'd' * 16, pattern=3 * ht.PAGE)
     with self.assertRaisesRegex(ht.StepFail, 'not cut short'):
       self.interrupted(third=fx['image'][2 * ht.PAGE:2 * ht.PAGE + 16])
-    for settings in (0x0000_00FF, 0x1234_0001):
-      with self.subTest(settings=hex(settings)), self.assertRaisesRegex(ht.StepFail, 'without a CRC'):
+    for settings in (0x0000_0001, 0x0000_00FF, 0x1234_0000):
+      with self.subTest(settings=hex(settings)), self.assertRaisesRegex(ht.StepFail, 'not marked updating'):
         self.interrupted(settings=settings)
+    with self.assertRaisesRegex(ht.StepFail, 'a SoftDevice alone'):
+      self.interrupted(after_softdevice=0x0000_0001)
 
   def test_softdevice_sends_the_release_package_then_verifies_every_run(self):
     bat = self.battery()

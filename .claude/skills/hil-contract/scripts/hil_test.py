@@ -53,7 +53,7 @@ ADAFRUIT_DEVICE_TYPE = 0x0052   # src/dfu_init.c: every init packet's device typ
 MBR_SIZE = 0x1000            # nrf_mbr.h
 PAGE = 0x1000                # nRF52840 flash: 256 pages of 4 kB (PS v1.7 4.2.2); src/flash_nrf5x.c buffers one page
 BOOTLOADER_SETTINGS = 0x000FF000   # dfu_types.h, nRF52840: bootloader_settings_t, bank_0 and bank_0_crc its first word
-BANK_VALID_APP, BANK_INVALID_APP = 0x01, 0xFF   # bootloader_types.h
+BANK_UPDATING, BANK_VALID_APP, BANK_INVALID_APP = 0x00, 0x01, 0xFF   # bootloader_types.h
 DHCSR, DHCSR_S_HALT = 0xE000EDF0, 1 << 17   # ARMv7-M ARM DDI 0403D C1.6.2: the core in Debug state
 RESETREAS, RESETREAS_SREQ = 0x40000400, 1 << 2   # nRF52840 PS v1.7 5.3.7.11: cumulative, write 1 to clear
 APP_FAMILY = {'nrf52840': 0xADA52840, 'nrf52833': 0x621E937A}   # src/usb/uf2/uf2cfg.h CFG_UF2_FAMILY_APP_ID
@@ -1073,7 +1073,8 @@ class Battery:
   def interrupted(self, nonce):
     """An interrupted UF2 transfer (SKILL.md Execution, interrupted): app D copied up to the first block of its
     third page (src/flash_nrf5x.c writes a page once the transfer moves past it), J-Link reads two pages written and
-    the third not, resets, and the mixed image runs, bank 0 being valid with CRC 0; then the whole of D runs."""
+    the third not, resets, and the drive comes back, bank 0 being marked updating; still so after a UF2 of the
+    installed SoftDevice alone; then the whole of D runs."""
     fx = fixture(self.f, nonce, pattern=3 * PAGE)
     uf2 = make_uf2(fx['image'], fx['start'], self.f['family'])
     written, whole = Path(self.dir) / 'interrupted-written.bin', Path(self.dir) / 'interrupted-whole.bin'
@@ -1088,15 +1089,22 @@ class Battery:
     if settings is None or after is None:
       raise StepFail('the bootloader settings or the third page did not read back', {'tail': out.splitlines()[-8:]})
     ev['bank0'] = {'state': settings & 0xFFFF, 'crc': settings >> 16}
-    if ev['bank0'] != {'state': BANK_VALID_APP, 'crc': 0}:
-      raise StepFail('bank 0 is not a valid app without a CRC: this outcome does not apply', ev)
+    if ev['bank0'] != {'state': BANK_UPDATING, 'crc': 0}:
+      raise StepFail('bank 0 is not marked updating: a reset could start the mixed image', ev)
     if struct.pack('<4I', *after) == fx['image'][2 * PAGE:2 * PAGE + 16]:
       raise StepFail("D's third page is in flash: the transfer was not cut short", ev)
     ev['readBack'] = {'written': f'{fx["start"]:#010x}+{2 * PAGE}', 'notWritten': f'{third:#010x}'}
     wait_for(self.drive.absent, USB_TIMEOUT, 'the drive leaving on the reset')
-    ev['mixedRan'] = self.app_ran(nonce)
-    ev['reenter'] = self.probe.reenter()
-    ev['copy'] = self.drive.copy(self.drive.wait(), uf2, self.dir)
+    dev = self.drive.wait()   # by itself: the partial copy's entry cleared GPREGRET
+    ev['backInDfu'] = self.drive.info(dev)
+    softdevice = Path(dict(self.f['runs'])[MBR_SIZE]).read_bytes()
+    ev['softdevice'] = self.drive.copy(dev, make_uf2(softdevice + b'\xff' * (-len(softdevice) % 256), MBR_SIZE,
+                                                     self.f['family']), self.dir)
+    dev = self.drive.wait()
+    out = self.probe.session(['h', f'mem32 {BOOTLOADER_SETTINGS:08X} 1', 'g'])
+    if word_at(out, BOOTLOADER_SETTINGS) != BANK_UPDATING:
+      raise StepFail('a SoftDevice alone changed bank 0 from updating', {**ev, 'tail': out.splitlines()[-4:]})
+    ev['copy'] = self.drive.copy(dev, uf2, self.dir)
     self.probe.session(['h', f'verifybin {whole} {fx["start"]:08X}', 'g'])
     ev['appRan'] = self.app_ran(nonce)
     return {**ev, **shown(fx, nonce)}

@@ -250,8 +250,16 @@ static inline bool in_uicr_space(uint32_t addr)
 //
 //--------------------------------------------------------------------+
 
+// End of the SoftDevice, latched because its rewrite changes DFU_BANK_0_REGION_START. Without a SoftDevice or an app in
+// its place (none yet, or a copy of it was cut), the one the bootloader is built for.
+static uint32_t _app_start;
+static bool     _app_was_incomplete;
+
 void uf2_init(void)
 {
+  _app_start = (is_sd_existed() || bootloader_app_is_valid()) ? DFU_BANK_0_REGION_START : (MBR_SIZE + SD_FLASH_SIZE);
+  _app_was_incomplete = bootloader_util_app_is_incomplete();
+
   strcat(infoUf2File, "SoftDevice: ");
 
   if ( is_sd_existed() )
@@ -400,6 +408,23 @@ void read_block(uint32_t block_no, uint8_t *data) {
 /* Write UF2
  *------------------------------------------------------------------*/
 
+// Whether the transfer may leave the application incomplete from this block on: the block belongs to it, or to a
+// SoftDevice that moves its start. Until the SoftDevice info arrives, any block above it may belong to the application.
+static bool block_affects_app(UF2_Block const *bl, WriteState *state)
+{
+  if ( bl->targetAddr == SOFTDEVICE_INFO_STRUCT_ADDRESS )
+  {
+    uint32_t sd_info[3]; // size of the struct, magic, end of the SoftDevice
+    memcpy(sd_info, bl->data, sizeof(sd_info));
+
+    state->has_sd_info = true;
+    return _app_start != ((sd_info[1] == SD_MAGIC_NUMBER) ? sd_info[2] : MBR_SIZE);
+  }
+
+  return (bl->targetAddr >= _app_start) ||
+         (!state->has_sd_info && (bl->targetAddr > SOFTDEVICE_INFO_STRUCT_ADDRESS));
+}
+
 /**
  * Write an uf2 block wrapped by 512 sector.
  * @return number of bytes processed, only 3 following values
@@ -412,6 +437,9 @@ int write_block (uint32_t block_no, uint8_t *data, WriteState *state)
   UF2_Block *bl = (void*) data;
 
   if ( !is_uf2_block(bl) ) return -1;
+
+  // Already complete, the reset is pending: a late block must not change what was validated
+  if ( state->numBlocks && (state->numWritten >= state->numBlocks) ) return -1;
 
   switch ( bl->familyID )
   {
@@ -439,6 +467,15 @@ int write_block (uint32_t block_no, uint8_t *data, WriteState *state)
       if ( in_app_space(bl->targetAddr) )
       {
         PRINTF("Write addr = 0x%08lX, block = %ld (%ld of %ld)\r\n", bl->targetAddr, bl->blockNo, state->numWritten, bl->numBlocks);
+
+        // Pages are rewritten in place: from the first changed block on, only a complete transfer makes the app valid
+        bool const affects_app = block_affects_app(bl, state);
+        if ( memcmp((void const *) bl->targetAddr, bl->data, bl->payloadSize) != 0 )
+        {
+          bootloader_util_bank_0_invalidate(affects_app);
+        }
+        state->lastAppAddr = (bl->targetAddr > state->lastAppAddr) ? bl->targetAddr : state->lastAppAddr;
+
         flash_nrf5x_write(bl->targetAddr, bl->data, bl->payloadSize, true);
       }else if ( bl->targetAddr < USER_FLASH_START )
       {
@@ -605,6 +642,13 @@ int write_block (uint32_t block_no, uint8_t *data, WriteState *state)
 
         // Failed if update bootloader without UCIR value
         if ( state->update_bootloader && !state->has_uicr )
+        {
+          state->aborted = true;
+        }
+
+        // A SoftDevice alone cannot validate an application that was incomplete before, or whose start it moves
+        if ( !state->update_bootloader && (state->lastAppAddr < DFU_BANK_0_REGION_START) &&
+             (_app_was_incomplete || (_app_start != DFU_BANK_0_REGION_START)) )
         {
           state->aborted = true;
         }

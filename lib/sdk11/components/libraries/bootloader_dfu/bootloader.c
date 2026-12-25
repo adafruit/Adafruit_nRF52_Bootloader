@@ -270,6 +270,13 @@ static void bootloader_settings_save(bootloader_settings_t * p_settings)
 }
 
 
+// The save erases the mark of an incomplete application, which BANK_INVALID_APP stands for as well
+static uint16_t bank_0_code_to_keep(bootloader_settings_t const * p_settings)
+{
+  return bootloader_util_app_is_incomplete() ? BANK_INVALID_APP : p_settings->bank_0;
+}
+
+
 void bootloader_dfu_update_process(dfu_update_status_t update_status)
 {
   __attribute__((aligned(4)))  static bootloader_settings_t settings;
@@ -303,7 +310,7 @@ void bootloader_dfu_update_process(dfu_update_status_t update_status)
   }
   else if (update_status.status_code == DFU_UPDATE_BOOT_COMPLETE)
   {
-    settings.bank_0         = p_bootloader_settings->bank_0;
+    settings.bank_0         = bank_0_code_to_keep(p_bootloader_settings);
     settings.bank_0_crc     = p_bootloader_settings->bank_0_crc;
     settings.bank_0_size    = p_bootloader_settings->bank_0_size;
     settings.bank_1         = BANK_VALID_BOOT;
@@ -325,7 +332,7 @@ void bootloader_dfu_update_process(dfu_update_status_t update_status)
     // This handles cases where SoftDevice was not updated, hence bank0 keeps its settings.
     else
     {
-      settings.bank_0         = p_bootloader_settings->bank_0;
+      settings.bank_0         = bank_0_code_to_keep(p_bootloader_settings);
       settings.bank_0_crc     = p_bootloader_settings->bank_0_crc;
       settings.bank_0_size    = p_bootloader_settings->bank_0_size;
     }
