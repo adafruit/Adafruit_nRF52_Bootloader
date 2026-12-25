@@ -51,6 +51,8 @@ typedef enum
 static pstorage_handle_t        m_bootsettings_handle;  /**< Pstorage handle to use for registration and identifying the bootloader module on subsequent calls to the pstorage module for load and store of bootloader setting in flash. */
 static bootloader_status_t      m_update_status;        /**< Current update status for the bootloader module to ensure correct behaviour when updating settings and when update completes. */
 static bool m_cancel_timeout_on_usb; /**< If set the timeout is cancelled when USB is enumerated. Otherwise, the timeout is only cancelled when DFU update is started. */
+static uint32_t m_vbus_extend_ms; /**< Added once to the timeout if VBUS is present when it expires. */
+static bool m_timeout_extended; /**< Tracks whether m_vbus_extend_ms was added, so we can exit when VBUS is removed. */
 static bool m_usb_was_mounted; /**< Tracks whether the USB DFU session was ever enumerated so we can exit when cable is later removed. */
 static bool m_startup_dfu_has_activity; /**< Tracks whether any valid serial or UF2 update traffic has started. */
 
@@ -110,6 +112,15 @@ static void dfu_startup_timer_handler(void * p_context)
   {
     return;
   }
+
+  // VBUS does not tell a slow host from a charger, hence only one extension
+  if (m_vbus_extend_ms && !m_timeout_extended &&
+      (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk))
+  {
+    m_timeout_extended = true;
+    app_timer_start(_dfu_startup_timer, APP_TIMER_TICKS(m_vbus_extend_ms), NULL);
+    return;
+  }
 #endif
 
   // nRF52832 forced DFU on startup
@@ -153,7 +164,7 @@ static void wait_for_events(void)
 
     // Exit startup DFU once USB was actually unplugged (VBUS gone), not on a
     // host-side re-enumeration or temporary unmount.
-    if (m_cancel_timeout_on_usb && m_usb_was_mounted &&
+    if (m_cancel_timeout_on_usb && (m_usb_was_mounted || m_timeout_extended) &&
         !(NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk))
     {
       bootloader_timeout_startup_dfu();
@@ -393,11 +404,13 @@ uint32_t bootloader_init(void)
 }
 
 
-uint32_t bootloader_dfu_start(bool ota, uint32_t timeout_ms, bool cancel_timeout_on_usb)
+uint32_t bootloader_dfu_start(bool ota, uint32_t timeout_ms, bool cancel_timeout_on_usb, uint32_t vbus_extend_ms)
 {
   uint32_t err_code;
 
   m_cancel_timeout_on_usb = cancel_timeout_on_usb && !ota;
+  m_vbus_extend_ms = vbus_extend_ms;
+  m_timeout_extended = false;
   m_usb_was_mounted = false;
   m_startup_dfu_has_activity = false;
 

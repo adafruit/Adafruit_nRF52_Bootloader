@@ -302,7 +302,7 @@ static void check_dfu_mode(void) {
     /* Even DFU is not active, we still force an 1000 ms dfu serial mode when startup
      * to support auto programming from Arduino IDE
      * Note: Double Reset WONT work with nrf52832 since all its SRAM got cleared with GPIO reset. */
-    bootloader_dfu_start(false, DFU_SERIAL_STARTUP_INTERVAL, false);
+    bootloader_dfu_start(false, DFU_SERIAL_STARTUP_INTERVAL, false, 0);
 #else
     // Note: RESETREAS is not clear by bootloader, it should be cleared by application upon init()
     if (reason_reset_pin) {
@@ -336,10 +336,12 @@ static void check_dfu_mode(void) {
     // Initiate an update of the firmware.
     if (APP_ASKS_FOR_SINGLE_TAP_RESET() || uf2_dfu || serial_only_dfu) {
       // If USB is not enumerated in 3s (eg. because we're running on battery), we restart into app.
-      bootloader_dfu_start(_ota_dfu, 3000, true);
+      // Windows can take longer: DFU requested by the application gets up to 10s in total while VBUS is present.
+      // The single tap mode does not, it would delay every power-up on a charger.
+      bootloader_dfu_start(_ota_dfu, 3000, true, (uf2_dfu || serial_only_dfu) ? 7000 : 0);
     } else {
       // No timeout if bootloader requires user action (double-reset).
-      bootloader_dfu_start(_ota_dfu, 0, false);
+      bootloader_dfu_start(_ota_dfu, 0, false, 0);
     }
 
     if (_ota_dfu) {
