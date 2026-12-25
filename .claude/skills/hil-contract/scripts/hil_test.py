@@ -1194,12 +1194,14 @@ class Battery:
     return {'tty': self.cdc_only(self.f['pid'], stale)}
 
   def refused_init(self, nonce, edit, key):
-    """An init packet SIGNED_FW refuses (unsigned, or signed by another key): the fresh app erased, bank 0 invalid,
-    and the bootloader reset (RESETREAS SREQ) or halted at BKPT (DHCSR S_HALT)."""
+    """An init packet SIGNED_FW refuses (unsigned, or signed by another key): the bootloader reset (RESETREAS SREQ) or
+    halted at BKPT (DHCSR S_HALT), bank 0 still the fresh app and valid, which runs after a J-Link reset."""
     ev, rb = self.signed_transfer(nonce, edit, key, False)
-    if rb['app'] != (0xFFFFFFFF,) * 4 or not (ev['halted'] or rb['reset']):
-      raise StepFail('no init packet refusal: the app is not erased, or the bootloader neither reset nor halted', ev)
-    return self.back_in_dfu(ev, rb)
+    if not (ev['halted'] or rb['reset']):
+      raise StepFail('no init packet refusal: the bootloader neither reset nor halted', ev)
+    self.cdc_gone('the bootloader leaving on the reset')
+    ev['appRan'] = self.app_ran(rb['fresh'])
+    return ev
 
   def refused_image(self, nonce, key):
     """An image changed after signing with `key`: received whole, its validation requested, then refused: no reset, no
@@ -1207,21 +1209,21 @@ class Battery:
     ev, rb = self.signed_transfer(nonce, tampered_after_signing(key), key, True)
     if ev['halted'] or rb['reset']:
       raise StepFail('the bootloader halted or reset on a received image instead of refusing its activation', ev)
-    ev['verified'] = f'{self.f["appStart"]:#010x}+{rb["image"].stat().st_size}'
-    return self.back_in_dfu(ev, rb)
+    ev['dfu'] = self.cdc_dfu(rb['stale'])
+    return ev
 
   def signed_transfer(self, nonce, edit, key, received):
     """A fresh app signed with `key` running, RESETREAS cleared, app `nonce`'s package rewritten by `edit` sent
-    through CDC-only serial DFU, then DHCSR read before a halt, RESETREAS, the settings and the app start read back
-    (with `received`, the whole image verified) and a reset (SKILL.md Execution, signed). (evidence, read-back) once
-    bank 0 reads invalid; with `received`, adafruit-nrfutil must have sent the stop packet."""
+    through CDC-only serial DFU, then DHCSR read before a halt, RESETREAS, the settings and bank 0 read back and a
+    reset (SKILL.md Execution, signed). (evidence, read-back) once bank 0 verifies: with `received` the whole image and
+    invalid, adafruit-nrfutil having sent the stop packet; else the fresh app and valid."""
     fresh = os.urandom(16)
     ev = {'before': {'serial': self.serial(fresh, edit=signed_by(key)), 'appRan': self.app_ran(fresh)}}
     fx = fixture(self.f, nonce)
     ev['enter'], tty = self.enter_cdc()
     pkg = self.package(fx['image'], f'refused-{nonce.hex()[:8]}', edit)
-    image = Path(self.dir) / f'refused-{nonce.hex()[:8]}-image.bin'
-    image.write_bytes(repackage_image(pkg))
+    image = Path(self.dir) / f'refused-{nonce.hex()[:8]}-bank0.bin'
+    image.write_bytes(repackage_image(pkg) if received else fixture(self.f, fresh)['image'])
     out = self.probe.session([f'w4 {RESETREAS:08X} FFFFFFFF', f'mem32 {RESETREAS:08X} 1'])
     if word_at(out, RESETREAS) != 0:
       raise StepFail('RESETREAS did not clear', {'tail': out.splitlines()[-4:]})
@@ -1231,23 +1233,17 @@ class Battery:
       raise StepFail('adafruit-nrfutil did not send the whole image and its stop packet', ev)
     stale = self.enumerations()
     out = self.probe.session([f'mem32 {DHCSR:08X} 1', 'h', f'mem32 {RESETREAS:08X} 1',
-                              f'mem32 {BOOTLOADER_SETTINGS:08X} 1', f'mem32 {self.f["appStart"]:08X} 4',
-                              *([f'verifybin {image} {self.f["appStart"]:08X}'] if received else []), 'r', 'g'])
+                              f'mem32 {BOOTLOADER_SETTINGS:08X} 1', f'verifybin {image} {self.f["appStart"]:08X}',
+                              'r', 'g'])
     dhcsr, reas, settings = word_at(out, DHCSR), word_at(out, RESETREAS), word_at(out, BOOTLOADER_SETTINGS)
-    app = words_at(out, self.f['appStart'], 4)
-    if dhcsr is None or reas is None or settings is None or app is None:
-      raise StepFail('DHCSR, RESETREAS, the settings or the app start did not read back',
-                     {'tail': out.splitlines()[-8:]})
+    if dhcsr is None or reas is None or settings is None:
+      raise StepFail('DHCSR, RESETREAS or the settings did not read back', {'tail': out.splitlines()[-8:]})
     ev.update(halted=bool(dhcsr & DHCSR_S_HALT), resetreas=f'{reas:08X}',
-              bank0={'state': settings & 0xFFFF, 'appStart': [f'{w:08X}' for w in app]}, package=pkg.name,
-              nonce=nonce.hex())
-    if settings & 0xFFFF != BANK_INVALID_APP:
-      raise StepFail('bank 0 is not marked invalid', ev)
-    return ev, {'app': tuple(app), 'reset': bool(reas & RESETREAS_SREQ), 'image': image, 'stale': stale}
-
-  def back_in_dfu(self, ev, rb):
-    ev['dfu'] = self.cdc_dfu(rb['stale'])
-    return ev
+              bank0={'state': settings & 0xFFFF, 'verified': f'{self.f["appStart"]:#010x}+{image.stat().st_size}'},
+              package=pkg.name, nonce=nonce.hex())
+    if settings & 0xFFFF != (BANK_INVALID_APP if received else BANK_VALID_APP):
+      raise StepFail(f'bank 0 is not marked {"invalid" if received else "valid"}', ev)
+    return ev, {'fresh': fresh, 'reset': bool(reas & RESETREAS_SREQ), 'stale': stale}
 
   def current_span(self, length):
     """(offset, length) of CURRENT.UF2 holding [appStart, appStart + length): one 512-byte block per 256 bytes of flash
