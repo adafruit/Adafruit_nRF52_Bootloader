@@ -577,6 +577,14 @@ uint32_t dfu_image_validate()
 }
 
 
+void dfu_timer_stop(void)
+{
+    // Peer activity need not be monitored any longer: ACTIVATE has been accepted.
+    uint32_t err_code = app_timer_stop(m_dfu_timer_id);
+    APP_ERROR_CHECK(err_code);
+}
+
+
 uint32_t dfu_image_activate()
 {
     uint32_t err_code;
