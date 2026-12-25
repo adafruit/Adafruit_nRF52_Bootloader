@@ -68,11 +68,13 @@ static void pstorage_callback_handler(pstorage_handle_t * p_handle,
         case PSTORAGE_CLEAR_OP_CODE:
             if (m_dfu_state == DFU_STATE_PREPARING)
             {
+                bool const init_accepted = erase_after_init_pkt();
+
                 m_functions.cleared();
-                m_dfu_state = DFU_STATE_RDY;
+                m_dfu_state = init_accepted ? DFU_STATE_RX_DATA_PKT : DFU_STATE_RDY;
                 if (m_data_pkt_cb != NULL)
                 {
-                    m_data_pkt_cb(START_PACKET, result, p_data);
+                    m_data_pkt_cb(init_accepted ? INIT_PACKET : START_PACKET, result, p_data);
                 }
             }
             break;
@@ -154,7 +156,9 @@ static void dfu_prepare_func_app_erase(uint32_t image_size)
     }
     else
     {
-        flash_nrf5x_erase(DFU_BANK_0_REGION_START, m_image_size);
+        // After the init packet the host waits only 1 s for an acknowledgement, too short to erase the
+        // whole bank: each page is erased as it is written, see dfu_data_pkt_handle().
+        if ( !erase_after_init_pkt() ) flash_nrf5x_erase(DFU_BANK_0_REGION_START, m_image_size);
 
         // invoke complete callback
         pstorage_callback_handler(&m_storage_handle_app, PSTORAGE_CLEAR_OP_CODE, NRF_SUCCESS, NULL, 0);
@@ -316,6 +320,9 @@ uint32_t dfu_start_pkt_handle(dfu_update_packet_t * p_packet)
 {
     uint32_t err_code;
 
+    // Before the sizes are stored: the erase after the init packet uses the accepted ones.
+    if ( DFU_STATE_IDLE != m_dfu_state ) return NRF_ERROR_INVALID_STATE;
+
     m_start_packet = *(p_packet->params.start_packet);
 
     // Check that the requested update procedure is supported.
@@ -367,13 +374,22 @@ uint32_t dfu_start_pkt_handle(dfu_update_packet_t * p_packet)
         m_functions.activate = dfu_activate_app;
     }
 
-    if ( DFU_STATE_IDLE != m_dfu_state ) return NRF_ERROR_INVALID_STATE;
-
     // Valid peer activity detected. Hence restart the DFU timer.
     err_code = dfu_timer_restart();
     VERIFY_SUCCESS(err_code);
 
-    m_functions.prepare(m_image_size);
+    if ( erase_after_init_pkt() )
+    {
+        m_dfu_state = DFU_STATE_RDY;
+        if (m_data_pkt_cb != NULL)
+        {
+            m_data_pkt_cb(START_PACKET, NRF_SUCCESS, NULL);
+        }
+    }
+    else
+    {
+        m_functions.prepare(m_image_size);
+    }
 
     return NRF_SUCCESS;
 }
@@ -436,7 +452,7 @@ uint32_t dfu_data_pkt_handle(dfu_update_packet_t * p_packet)
             }
             else
             {
-                flash_nrf5x_write(DFU_BANK_0_REGION_START + m_data_received, p_data, data_length, false);
+                flash_nrf5x_write(DFU_BANK_0_REGION_START + m_data_received, p_data, data_length, erase_after_init_pkt());
                 pstorage_callback_handler(mp_storage_handle_active, PSTORAGE_STORE_OP_CODE, NRF_SUCCESS, (uint8_t *) p_data, data_length);
             }
 
@@ -449,7 +465,7 @@ uint32_t dfu_data_pkt_handle(dfu_update_packet_t * p_packet)
             }
             else
             {
-                if ( !is_ota() ) flash_nrf5x_flush(false);
+                if ( !is_ota() ) flash_nrf5x_flush(erase_after_init_pkt());
 
                 // The entire image has been received. Return NRF_SUCCESS.
                 err_code = NRF_SUCCESS;
@@ -481,7 +497,15 @@ uint32_t dfu_init_pkt_complete(void)
         err_code = dfu_init_prevalidate(m_init_packet, m_init_packet_length, m_start_packet.dfu_update_mode);
         if (err_code == NRF_SUCCESS)
         {
-            m_dfu_state = DFU_STATE_RX_DATA_PKT;
+            if ( erase_after_init_pkt() )
+            {
+                m_functions.prepare(m_image_size);
+                if (m_dfu_state == DFU_STATE_PREPARING) err_code = NRF_ERROR_BUSY;
+            }
+            else
+            {
+                m_dfu_state = DFU_STATE_RX_DATA_PKT;
+            }
         }
         else
         {

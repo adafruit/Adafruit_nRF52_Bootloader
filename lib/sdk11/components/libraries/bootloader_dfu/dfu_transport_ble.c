@@ -298,6 +298,16 @@ static void dfu_cb_handler(uint32_t packet, uint32_t result, uint8_t * p_data)
             APP_ERROR_CHECK(err_code);
             break;
 
+        case INIT_PACKET:
+            // Bank erased after the init packet was accepted, see NRF_ERROR_BUSY in on_dfu_evt()
+            prioritize_ble_over_flash_writes();
+
+            resp_val = nrf_err_code_translate(result, BLE_DFU_INIT_PROCEDURE);
+
+            err_code = ble_dfu_response_send(&m_dfu, BLE_DFU_INIT_PROCEDURE, resp_val);
+            APP_ERROR_CHECK(err_code);
+            break;
+
         default:
             // ignore.
             break;
@@ -617,6 +627,12 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
             if ((uint8_t)p_evt->evt.ble_dfu_pkt_write.p_data[0] == DFU_INIT_COMPLETE)
             {
                 err_code = dfu_init_pkt_complete();
+                if (err_code == NRF_ERROR_BUSY)
+                {
+                    // Accepted, the bank is being erased: dfu_cb_handler() responds once it is done.
+                    prioritize_flash_writes_over_ble();
+                    break;
+                }
 
                 // Translate the err_code returned by the above function to DFU Response Value.
                 resp_val = nrf_err_code_translate(err_code, BLE_DFU_INIT_PROCEDURE);

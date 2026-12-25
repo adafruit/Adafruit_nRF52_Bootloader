@@ -773,14 +773,15 @@ class BatteryRun(unittest.TestCase):
     with self.assertRaisesRegex(ht.StepFail, 'holds the whole image'):
       self.cut(tail=fx['image'][ht.CUT_PAGES * ht.PAGE:][:16])
 
-  def signed_refusal(self, received, words=None, settings=0x0000_00FF, dhcsr=0x00010001, reas=ht.RESETREAS_SREQ,
+  def signed_refusal(self, received, settings=None, dhcsr=0x00010001, reas=ht.RESETREAS_SREQ,
                      nrfutil=(1, 'Exception: port gone\n'), verify_fails=False):
     """Battery.refused_signed with the probe and tools mocked: the read-back session returns `dhcsr`, `reas`,
-    `settings` and the app start's `words` (by default what the case leaves); `verify_fails` makes its verifybin fail
-    as the J-Link session's judge would."""
+    and `settings` (by default what the case leaves); `verify_fails` makes its verifybin fail as the J-Link session's
+    judge would."""
     bat, calls, sessions = self.dual(), [], []
     fx = ht.fixture(bat.f, b'c' * 16)
-    words = words if words is not None else (struct.unpack_from('<4I', fx['image']) if received else (0xFFFFFFFF,) * 4)
+    settings = settings if settings is not None else 0xFF if received else 0x01
+    fresh = []
 
     def session(cmds):
       sessions.append(cmds)
@@ -790,9 +791,10 @@ class BatteryRun(unittest.TestCase):
       if verify_fails and any(c.startswith('verifybin') for c in cmds):
         raise ht.StepFail('J-Link session failed: Verify failed')
       return (mem32_line(ht.DHCSR, dhcsr) + mem32_line(ht.RESETREAS, reas)
-              + mem32_line(ht.BOOTLOADER_SETTINGS, settings) + mem32_line(bat.f['appStart'], *words))
-    with mock.patch.object(bat, 'serial', side_effect=lambda n, edit: calls.append('fresh') or {}), \
-         mock.patch.object(bat, 'app_ran', side_effect=lambda n: calls.append('ran') or {}), \
+              + mem32_line(ht.BOOTLOADER_SETTINGS, settings))
+    with mock.patch.object(bat, 'serial', side_effect=lambda n, edit: fresh.append(n) or calls.append('fresh') or {}), \
+         mock.patch.object(bat, 'app_ran', side_effect=lambda n: calls.append(('ran', n)) or {}), \
+         mock.patch.object(bat, 'cdc_gone', side_effect=lambda what: calls.append('gone')), \
          mock.patch.object(bat.probe, 'reenter', return_value={}), \
          mock.patch.object(bat, 'cdc_only',
                            side_effect=lambda pid=None, stale=(): calls.append(('cdc', pid)) or '/dev/ttyACM9'), \
@@ -801,32 +803,38 @@ class BatteryRun(unittest.TestCase):
          mock.patch.object(bat.tools, 'spawn', side_effect=lambda argv, t: calls.append(argv) or nrfutil), \
          mock.patch.object(bat.probe, 'session', side_effect=session):
       ev = bat.refused_image(b'c' * 16, 1) if received else bat.refused_init(b'c' * 16, None, 1)
-    self.assertEqual(calls[:4], ['fresh', 'ran', ('cdc', None), 'probe'])   # a fresh app, then RESETREAS cleared
+    ran = ('ran', fresh[0])
+    self.assertEqual(calls[:4], ['fresh', ran, ('cdc', None), 'probe'])   # a fresh app, then RESETREAS cleared
     self.assertIn('--singlebank', calls[4])
-    self.assertEqual(calls[5:], ['probe', ('cdc', bat.f['pid'])])
+    self.assertEqual(calls[5:], ['probe', *([('cdc', bat.f['pid'])] if received else ['gone', ran])])
     self.assertEqual(sessions[0], [f'w4 {ht.RESETREAS:08X} FFFFFFFF', f'mem32 {ht.RESETREAS:08X} 1'])
     self.assertEqual((sessions[1][0], sessions[1][1], sessions[1][-2:]), (f'mem32 {ht.DHCSR:08X} 1', 'h', ['r', 'g']))
-    self.assertEqual(any(c.startswith('verifybin') for c in sessions[1]), received)
+    verify = next(c for c in sessions[1] if c.startswith('verifybin'))
+    self.assertTrue(verify.endswith(f'{bat.f["appStart"]:08X}'))
+    self.assertEqual(Path(verify.split()[1]).read_bytes(),
+                     fx['image'] if received else ht.fixture(bat.f, fresh[0])['image'])
     return ev
 
-  def test_an_init_packet_refusal_erases_the_fresh_app_and_resets_or_halts(self):
+  def test_an_init_packet_refusal_keeps_the_fresh_app_and_resets_or_halts(self):
     ev = self.signed_refusal(False)
-    self.assertEqual((ev['bank0']['state'], ev['halted'], ev['resetreas']), (0xFF, False, '00000004'))
+    self.assertEqual((ev['bank0']['state'], ev['halted'], ev['resetreas']), (0x01, False, '00000004'))
     self.assertTrue(self.signed_refusal(False, dhcsr=0x00030003, reas=0)['halted'])
-    with self.assertRaisesRegex(ht.StepFail, 'not marked invalid'):
-      self.signed_refusal(False, settings=0x01)
+    with self.assertRaisesRegex(ht.StepFail, 'not marked valid'):
+      self.signed_refusal(False, settings=0xFF)
+    with self.assertRaisesRegex(ht.StepFail, 'Verify failed'):
+      self.signed_refusal(False, verify_fails=True)
 
-  def test_no_refusal_without_a_reset_or_halt_or_with_the_app_kept(self):
+  def test_no_refusal_without_a_reset_or_halt(self):
     # nrfutil failing before it sent anything leaves the bootloader idle: no reset, no halt
     with self.assertRaisesRegex(ht.StepFail, 'no init packet refusal'):
       self.signed_refusal(False, reas=0)
-    with self.assertRaisesRegex(ht.StepFail, 'no init packet refusal'):
-      self.signed_refusal(False, words=(1, 2, 3, 4))
 
   def test_a_tampered_image_is_received_whole_and_never_activated(self):
     done = (0, 'Sending firmware file\nActivating new firmware\nDevice programmed.\n')
     ev = self.signed_refusal(True, reas=0, nrfutil=done)
-    self.assertEqual(ev['verified'], '0x00026000+4352')
+    self.assertEqual(ev['bank0'], {'state': 0xFF, 'verified': '0x00026000+4352'})
+    with self.assertRaisesRegex(ht.StepFail, 'not marked invalid'):
+      self.signed_refusal(True, settings=0x01, reas=0, nrfutil=done)
     # cut short after its first page: no stop packet, so validation was never requested
     with self.assertRaisesRegex(ht.StepFail, 'stop packet'):
       self.signed_refusal(True, reas=0, nrfutil=(124, 'Sending firmware file\n####\n'))

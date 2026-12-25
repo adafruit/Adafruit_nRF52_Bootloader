@@ -28,7 +28,7 @@
 
 /**@brief DFU event callback for asynchronous calls.
  *
- * @param[in] packet  Packet type for which this callback is related. START_PACKET, DATA_PACKET.
+ * @param[in] packet  Packet type for which this callback is related. START_PACKET, INIT_PACKET, DATA_PACKET.
  * @param[in] result  Operation result code. NRF_SUCCESS when a queued operation was successful.
  * @param[in] p_data  Pointer to the data to which the operation is related.
  */
@@ -125,6 +125,8 @@ uint32_t dfu_sd_image_swap(void);
 
 /**@brief Function for handling DFU init packet complete.
  *
+ * @retval    NRF_ERROR_BUSY if the init packet is accepted and the bank is being erased: the callback is
+ *            called with INIT_PACKET once it is done.
  * @return    NRF_SUCCESS on success, an error_code otherwise.
  */
 uint32_t dfu_init_pkt_complete(void);

@@ -26,6 +26,7 @@
 #define DFU_BANK_INTERNAL_H__
 
 #include <dfu_types.h>
+#include "boards.h"
 
 /**@brief States of the DFU state machine. */
 typedef enum
@@ -80,6 +81,23 @@ typedef struct
     dfu_bank_cleared_t  cleared;                                                    /**< Function pointer to the cleared function called after prepare function completes. */
     dfu_bank_activate_t activate;                                                   /**< Function pointer to the activate function called on finalizing the update procedure. */
 } dfu_bank_func_t;
+
+/**@brief Function for checking if a bank is erased only once the init packet is accepted.
+ *
+ * @details With SIGNED_FW a package that fails the signature check must not cost the installed app.
+ *          Not over the nRF52832 UART: an erase halts the CPU, which loses received bytes, and the
+ *          host pauses for it after the start packet only.
+ */
+static inline bool erase_after_init_pkt(void)
+{
+#if defined(SIGNED_FW) && defined(NRF_USBD)
+    return true;
+#elif defined(SIGNED_FW)
+    return is_ota();
+#else
+    return false;
+#endif
+}
 
 #endif // DFU_BANK_INTERNAL_H__
 
