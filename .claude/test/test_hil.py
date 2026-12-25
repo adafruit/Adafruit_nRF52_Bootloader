@@ -545,9 +545,10 @@ class BatteryRun(unittest.TestCase):
                              ('pulse', [150]), ('drive',)])
     self.assertEqual(ev['inWindow']['info'], ['UF2 Bootloader x'])
 
-  def interrupted(self, third=None, settings=0x0000_0001):
+  def interrupted(self, third=None, settings=0x0000_0001, up=False):
     """Battery.interrupted with the probe and drive mocked: the first J-Link session reads `settings` back, and the
-    third page's first 16 bytes as `third`, by default bytes D does not hold there."""
+    third page's first 16 bytes as `third`, by default bytes D does not hold there. `up`: a drive is already
+    enumerated."""
     bat, copies, sessions, calls = self.battery(), [], [], []
     nonce = b'd' * 16
     fx = ht.fixture(FACTS, nonce, pattern=3 * ht.PAGE)
@@ -565,6 +566,7 @@ class BatteryRun(unittest.TestCase):
       return {}
     with mock.patch.object(bat.probe, 'reenter', side_effect=lambda: calls.append('enter') or {}), \
          mock.patch.object(bat.probe, 'session', side_effect=session), \
+         mock.patch.object(bat.drive, 'present', return_value='/dev/sdz' if up else None), \
          mock.patch.object(bat.drive, 'wait', return_value='/dev/sdz'), \
          mock.patch.object(bat.drive, 'copy', side_effect=copy), \
          mock.patch.object(bat.drive, 'absent', return_value=True), \
@@ -584,6 +586,11 @@ class BatteryRun(unittest.TestCase):
     self.assertEqual(Path(verify.split()[1]).read_bytes(), fx['image'][:2 * ht.PAGE])
     self.assertEqual(Path(sessions[1][1].split()[1]).read_bytes(), fx['image'])
     self.assertEqual(ev['bank0'], {'state': 1, 'crc': 0})
+
+  def test_interrupted_copies_to_the_drive_update_left_up_without_a_reset(self):
+    calls = self.interrupted(up=True)[-1]
+    app = ('app', b'd' * 16)
+    self.assertEqual(calls, ['copy', 'probe', app, 'enter', 'copy', 'probe', app])
 
   def test_interrupted_refuses_a_whole_third_page_or_another_bank_state(self):
     fx = ht.fixture(FACTS, b'd' * 16, pattern=3 * ht.PAGE)
