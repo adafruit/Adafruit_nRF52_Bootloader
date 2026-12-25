@@ -60,6 +60,9 @@ void reset_to_uf2(void) {
 }
 ```
 
+After such a UF2 or Serial request the bootloader starts the application again if no USB host enumerates it within
+3 seconds, or 10 seconds while USB power is present.
+
 On the Nordic PCA10056 DK board, `DFU` is connected to **Button1**, and `FRST` is connected to **Button2**.
 So holding down **Button1** while clicking **RESET** will put the board into USB bootloader mode, with UF2 and CDC support.
 Holding down **Button2** while clicking **RESET** will put the board into OTA (over-the-air) bootloader mode.

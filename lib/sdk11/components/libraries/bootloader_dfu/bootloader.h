@@ -46,10 +46,15 @@ bool bootloader_must_reset_to_self(void);
 bool bootloader_app_is_valid(void);
 
 /**@brief Function for starting the Device Firmware Update.
- * 
+ *
+ * @param[in]  ota                   Use BLE OTA instead of serial/USB; the timeout does not apply.
+ * @param[in]  timeout_ms            Exit if no update started within this time, 0 for no timeout.
+ * @param[in]  cancel_timeout_on_usb USB enumeration cancels the timeout.
+ * @param[in]  vbus_extend_ms        Added once to timeout_ms if VBUS is present when it expires; unused without USB.
+ *
  * @retval     NRF_SUCCESS If new application image was successfully transferred.
  */
-uint32_t bootloader_dfu_start(bool ota, uint32_t timeout_ms, bool cancel_timeout_on_usb);
+uint32_t bootloader_dfu_start(bool ota, uint32_t timeout_ms, bool cancel_timeout_on_usb, uint32_t vbus_extend_ms);
 
 /**@brief Function for exiting bootloader and booting into application.
  *
