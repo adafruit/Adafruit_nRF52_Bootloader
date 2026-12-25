@@ -735,6 +735,11 @@ class Probe:
       raise StepFail(f'NVMC not ready after ERASEALL ({"no read" if ready is None else f"{ready:08X}"})')
     return {'erased': True, 'verified': verify_runs(f)[1]}
 
+  def clear_resetreas(self):
+    out = self.session([f'w4 {RESETREAS:08X} FFFFFFFF', f'mem32 {RESETREAS:08X} 1'])
+    if word_at(out, RESETREAS) != 0:
+      raise StepFail('RESETREAS did not clear', {'tail': out.splitlines()[-4:]})
+
   def samples(self):
     """Two register samples a commanded APP_SAMPLE_MS apart, the CPU running between them, in one session."""
     out = self.session(['h', 'regs', 'g', f'sleep {APP_SAMPLE_MS}', 'h', 'regs', 'g'])
@@ -890,9 +895,8 @@ class Drive:
       raise StepFail(f'INFO_UF2.TXT does not name {bad}', {'info': lines})
     return lines
 
-  def copy(self, dev, uf2, workdir, leaves=True):
-    """`uf2` copied to the drive and flushed; the drive then leaves, or with `leaves` False (a transfer the
-    bootloader cannot complete) stays."""
+  def send(self, dev, uf2, workdir):
+    """`uf2` copied to the drive and flushed; what the drive does then is the caller's to judge."""
     path = Path(workdir) / 'copy.uf2'
     path.write_bytes(uf2)
     code, out = self.tools.spawn(['mcopy', '-o', '-i', dev, path, '::APP.UF2'], 60)
@@ -901,11 +905,33 @@ class Drive:
     code, res = self.tools.child_json(['flush', '--dev', dev], CHILD_TIMEOUT, 'flush')
     if code not in (0, FLUSH_GONE):
       raise StepFail('flush failed', {'result': res})
+    return {'flush': 'flushed' if code == 0 else 'device gone before flush'}
+
+  def copy(self, dev, uf2, workdir, leaves=True):
+    """`uf2` sent to the drive; the drive then leaves, or with `leaves` False (a transfer the bootloader cannot
+    complete) stays."""
+    ev = self.send(dev, uf2, workdir)
     if not leaves:
       stays_away(self.absent, QUIET, 'the drive left after a copy it cannot complete')
-      return {'flush': 'flushed' if code == 0 else 'device gone before flush', 'stayed': QUIET}
+      return {**ev, 'stayed': QUIET}
     wait_for(self.absent, LEAVE_TIMEOUT, 'the drive leaving after the copy')
-    return {'flush': 'flushed' if code == 0 else 'device gone before flush'}
+    return ev
+
+  def rebooted(self):
+    """(drive, INFO_UF2.TXT lines) of the bootloader after a proven reset straight back into DFU, which can leave the
+    bus too briefly to be seen gone. The enumeration from before it can still be up: only the rebooted bootloader
+    answers a read."""
+    end = time.monotonic() + USB_TIMEOUT
+    while True:
+      try:
+        dev = self.wait()
+        return dev, self.info(dev)
+      except NotEnded:
+        raise
+      except StepFail:
+        if time.monotonic() >= end:
+          raise
+        time.sleep(0.2)
 
 
 # ------------------------------------------------------------------ the battery
@@ -1094,13 +1120,11 @@ class Battery:
     if struct.pack('<4I', *after) == fx['image'][2 * PAGE:2 * PAGE + 16]:
       raise StepFail("D's third page is in flash: the transfer was not cut short", ev)
     ev['readBack'] = {'written': f'{fx["start"]:#010x}+{2 * PAGE}', 'notWritten': f'{third:#010x}'}
-    wait_for(self.drive.absent, USB_TIMEOUT, 'the drive leaving on the reset')
-    dev = self.drive.wait()   # by itself: the partial copy's entry cleared GPREGRET
-    ev['backInDfu'] = self.drive.info(dev)
+    # by itself: the partial copy's entry cleared GPREGRET; the session's judged `r` proves the reset
+    dev, ev['backInDfu'] = self.drive.rebooted()
     softdevice = Path(dict(self.f['runs'])[MBR_SIZE]).read_bytes()
-    ev['softdevice'] = self.drive.copy(dev, make_uf2(softdevice + b'\xff' * (-len(softdevice) % 256), MBR_SIZE,
-                                                     self.f['family']), self.dir)
-    dev = self.drive.wait()
+    ev['softdevice'], dev = self.copy_back_to_dfu(dev, make_uf2(softdevice + b'\xff' * (-len(softdevice) % 256),
+                                                                MBR_SIZE, self.f['family']))
     out = self.probe.session(['h', f'mem32 {BOOTLOADER_SETTINGS:08X} 1', 'g'])
     if word_at(out, BOOTLOADER_SETTINGS) != BANK_UPDATING:
       raise StepFail('a SoftDevice alone changed bank 0 from updating', {**ev, 'tail': out.splitlines()[-4:]})
@@ -1108,6 +1132,23 @@ class Battery:
     self.probe.session(['h', f'verifybin {whole} {fx["start"]:08X}', 'g'])
     ev['appRan'] = self.app_ran(nonce)
     return {**ev, **shown(fx, nonce)}
+
+  def copy_back_to_dfu(self, dev, uf2):
+    """`uf2`, after which the bootloader resets straight back into DFU: (evidence, the rebooted bootloader's drive).
+    RESETREAS.SREQ, set after the copy, proves the reset. All of RESETREAS is cleared before it: with RESETPIN still
+    set from `double-reset`, the bootloader's SystemInit (lib/nrfx/mdk, erratum 136) would erase SREQ at startup."""
+    self.probe.clear_resetreas()
+    ev = self.drive.send(dev, uf2, self.dir)
+
+    def reset():
+      out = self.probe.session([f'mem32 {RESETREAS:08X} 1'], judge=False)   # one the reset breaks is read again
+      reas = word_at(out, RESETREAS)
+      return reas if reas and reas & RESETREAS_SREQ else None
+    # not judged from the host: usb-storage's error recovery can port-reset the rebooting board, and the kernel then
+    # keeps its usb_device, with no disconnect and the same enumeration
+    ev['resetreas'] = f'{wait_for(reset, LEAVE_TIMEOUT, "the bootloader reset after the copy (RESETREAS.SREQ)"):08X}'
+    dev, ev['info'] = self.drive.rebooted()
+    return ev, dev
 
   def softdevice(self, nonce):
     """A same-image SoftDevice and bootloader transfer and validation through the release package (SKILL.md
@@ -1230,9 +1271,7 @@ class Battery:
     pkg = self.package(fx['image'], f'refused-{nonce.hex()[:8]}', edit)
     image = Path(self.dir) / f'refused-{nonce.hex()[:8]}-image.bin'
     image.write_bytes(repackage_image(pkg))
-    out = self.probe.session([f'w4 {RESETREAS:08X} FFFFFFFF', f'mem32 {RESETREAS:08X} 1'])
-    if word_at(out, RESETREAS) != 0:
-      raise StepFail('RESETREAS did not clear', {'tail': out.splitlines()[-4:]})
+    self.probe.clear_resetreas()
     code, out = self.tools.spawn(['adafruit-nrfutil', *serial_argv(pkg, tty, True)], NRFUTIL_TIMEOUT)
     ev['nrfutil'] = {'exit': code, 'tail': out.strip().splitlines()[-2:]}
     if received and (code or 'Activating new firmware' not in out):

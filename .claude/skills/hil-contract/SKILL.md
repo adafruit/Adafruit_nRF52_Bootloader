@@ -125,8 +125,11 @@ from its own evidence:
    `BANK_UPDATING` (`0x00`), cleared before the first page changed (`write_block` in `src/usb/uf2/ghostfat.c`), so
    `bootloader_app_is_valid` refuses the mixed image and the drive comes back by itself, `INFO_UF2.TXT` as in `dfu`.
    A UF2 of the installed SoftDevice alone, copied next, completes and resets but leaves bank 0 so
-   (`bootloader_util_app_is_incomplete`), and the drive comes back again. Then the whole of D, copied through that
-   drive, verifies and runs.
+   (`bootloader_util_app_is_incomplete`), and the drive comes back again. J-Link proves that reset, since the kernel can
+   keep the USB device through it: RESETREAS `SREQ` set after the copy, then `INFO_UF2.TXT` read from the drive. All of
+   RESETREAS is cleared before the copy (PS v1.7 5.3.7.11): while `RESETPIN` is still set from `double-reset`, the
+   errata [136] workaround in the bootloader's `SystemInit` (`lib/nrfx/mdk/system_nrf52840.c`) clears every other bit
+   at startup, `SREQ` included. Then the whole of D, copied through that drive, verifies and runs.
 11. `softdevice`: a same-image transfer and validation. The record's release package (`genpkg --softdevice
    --bootloader`: the installed S140 6.1.1 and the candidate; no other SoftDevice is documented for a 6.1.1 build)
    through CDC-only serial DFU. The bootloader erases the app region to receive them; on the next boot
