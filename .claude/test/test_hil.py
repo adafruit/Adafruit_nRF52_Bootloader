@@ -1797,7 +1797,18 @@ class Cli(unittest.TestCase):
     with tempfile.TemporaryFile() as stdin:   # a file flushes, /dev/null refuses to
       p = subprocess.run([sys.executable, '-B', SCRIPTS / 'hil_test.py', 'flush', '--dev', '/dev/stdin'], stdin=stdin,
                          capture_output=True, text=True)
-    self.assertEqual((p.returncode, json.loads(p.stdout)), (1, {'ok': False, 'errno': 'EINVAL'}), p.stderr)
+    self.assertEqual((p.returncode, json.loads(p.stdout)), (1, {'ok': False, 'op': 'fsync', 'errno': 'EINVAL'}),
+                     p.stderr)
+
+  def test_a_flush_names_the_call_that_failed_and_counts_only_a_device_that_left_as_gone(self):
+    for op, errnos in (('open', {'ENOENT': True, 'ENXIO': True, 'ENODEV': True, 'ENOMEDIUM': True, 'EIO': False}),
+                       ('fsync', {'ENODEV': True, 'EIO': True, 'ENOMEDIUM': False})):
+      for name, gone in errnos.items():
+        out = io.StringIO()
+        with self.subTest(op=op, errno=name), tempfile.NamedTemporaryFile() as f, contextlib.redirect_stdout(out), \
+             mock.patch.object(ht.os, op, side_effect=OSError(getattr(errno, name), name)):
+          self.assertEqual(ht.main(['flush', '--dev', f.name]), ht.FLUSH_GONE if gone else 1)
+          self.assertEqual(json.loads(out.getvalue()), {'ok': False, 'op': op, 'errno': name})
 
   def test_run_refuses_a_board_pending_commissioning(self):
     buf = io.StringIO()
@@ -2106,6 +2117,22 @@ class DriveAbsence(unittest.TestCase):
               drive.copy('/dev/sdz', b'uf2', d, leaves=False)
           else:
             self.assertEqual(drive.copy('/dev/sdz', b'uf2', d, leaves=False)['stayed'], 0.3)
+
+  def test_no_medium_at_the_flush_passes_only_a_copy_whose_device_then_leaves(self):
+    res = {'ok': False, 'op': 'open', 'errno': 'ENOMEDIUM'}
+    for serial, leaves, failed in ((False, True, None), ('2467eb236e0e4f2d', True, 'leaving after the copy'),
+                                   ('2467eb236e0e4f2d', False, 'flush failed')):
+      with self.subTest(serial=serial, leaves=leaves):
+        drive = self.drive(serial)
+        drive.tools = mock.Mock(spawn=mock.Mock(return_value=(0, '')),
+                                child_json=mock.Mock(return_value=(ht.FLUSH_GONE, res)))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ht, 'LEAVE_TIMEOUT', 0.3), \
+             mock.patch.object(ht, 'QUIET', 0.3):
+          if failed:
+            with self.assertRaisesRegex(ht.StepFail, failed):
+              drive.copy('/dev/sdz', b'uf2', d, leaves=leaves)
+          else:
+            self.assertEqual(drive.copy('/dev/sdz', b'uf2', d), {'flush': 'device gone before flush', 'gone': res})
 
 
 if __name__ == '__main__':
