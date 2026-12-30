@@ -1079,7 +1079,9 @@ class Battery:
     written, whole = Path(self.dir) / 'interrupted-written.bin', Path(self.dir) / 'interrupted-whole.bin'
     written.write_bytes(fx['image'][:2 * PAGE])
     whole.write_bytes(fx['image'])
-    ev = {'enter': self.probe.reenter()}
+    ev = {}
+    if not self.drive.present():   # after a reset, `update`'s drive stays enumerated for a moment
+      ev['enter'] = self.probe.reenter()
     ev['partial'] = self.drive.copy(self.drive.wait(), uf2[:(2 * PAGE // 256 + 1) * 512], self.dir, leaves=False)
     third = fx['start'] + 2 * PAGE
     out = self.probe.session(['h', f'mem32 {BOOTLOADER_SETTINGS:08X} 1', f'verifybin {written} {fx["start"]:08X}',
