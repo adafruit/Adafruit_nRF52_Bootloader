@@ -105,6 +105,7 @@ static dfu_ble_peer_data_t  m_ble_peer_data;                                    
 static bool                 m_ble_peer_data_valid    = false;                                        /**< True if BLE Peer data has been exchanged from application. */
 static uint32_t             m_direct_adv_cnt         = APP_DIRECTED_ADV_TIMEOUT;                     /**< Counter of direct advertisements. */
 static uint8_t            * mp_final_packet;                                                         /**< Pointer to final data packet received. When callback for succesful packet handling is received from dfu bank handling a transfer complete response can be sent to peer. */
+static bool                 m_init_resp_pending      = false;                                        /**< True while the connected DFU Controller awaits the response to its init packet, sent once the bank is erased. */
 
 
 static ble_gap_addr_t      const * m_whitelist[1];                                                  /**< List of peers in whitelist (only one) */
@@ -296,6 +297,25 @@ static void dfu_cb_handler(uint32_t packet, uint32_t result, uint8_t * p_data)
                                              BLE_DFU_START_PROCEDURE,
                                              resp_val);
             APP_ERROR_CHECK(err_code);
+            break;
+
+        case INIT_PACKET:
+            // Bank erased after the init packet was accepted, see NRF_ERROR_BUSY in on_dfu_evt()
+            prioritize_ble_over_flash_writes();
+
+            // The controller left during the erase: a new one must not get its response.
+            if (!m_init_resp_pending) break;
+            m_init_resp_pending = false;
+
+            resp_val = nrf_err_code_translate(result, BLE_DFU_INIT_PROCEDURE);
+
+            err_code = ble_dfu_response_send(&m_dfu, BLE_DFU_INIT_PROCEDURE, resp_val);
+
+            // The link can be down before its BLE_GAP_EVT_DISCONNECTED is fetched.
+            if ((err_code != BLE_ERROR_INVALID_CONN_HANDLE) && (err_code != NRF_ERROR_INVALID_STATE))
+            {
+                APP_ERROR_CHECK(err_code);
+            }
             break;
 
         default:
@@ -617,6 +637,13 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
             if ((uint8_t)p_evt->evt.ble_dfu_pkt_write.p_data[0] == DFU_INIT_COMPLETE)
             {
                 err_code = dfu_init_pkt_complete();
+                if (err_code == NRF_ERROR_BUSY)
+                {
+                    // Accepted, the bank is being erased: dfu_cb_handler() responds once it is done.
+                    m_init_resp_pending = true;
+                    prioritize_flash_writes_over_ble();
+                    break;
+                }
 
                 // Translate the err_code returned by the above function to DFU Response Value.
                 resp_val = nrf_err_code_translate(err_code, BLE_DFU_INIT_PROCEDURE);
@@ -827,7 +854,8 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
                 advertising_start();
             }
 
-            m_conn_handle = BLE_CONN_HANDLE_INVALID;
+            m_conn_handle       = BLE_CONN_HANDLE_INVALID;
+            m_init_resp_pending = false;
 
             break;
 

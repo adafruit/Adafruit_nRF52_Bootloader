@@ -58,7 +58,7 @@ void flash_nrf5x_flush (bool need_erase)
         // Since dfu_prepare_func_app_erase() already erase the page for us, we can skip it here.
         // - nRF52840 dfu serial/uf2 are USB-based which are DMA and should have no problems.
         //
-        // Note: MSC uf2 does not erase page in advance like dfu serial
+        // Note: MSC uf2 and signed USB serial do not erase pages in advance like other dfu serial
         if ( need_erase )
         {
             PRINTF("Erase and ");

@@ -159,15 +159,16 @@ against:
 2. `serial`, `app-ran`: app A, signed with the test key, through CDC-only serial DFU; A runs.
 3. `unsigned`, `wrong-key`, `tampered`: each first installs and runs a fresh app signed with the test key, then clears
    RESETREAS (nRF52840 PS v1.7 5.3.7.11: cumulative, a field cleared by writing 1) and sends app C unsigned, app D
-   signed by a random key or app E whose image changed after signing through CDC-only serial DFU. The start packet
-   erases bank 0 and marks it invalid (`dfu_single_bank.c`, `DFU_BANK_0_ERASED`), so a refused package leaves no
-   app. The first two fail the signature check, which ends in `app_error_fault_handler`: a soft reset, or `BKPT`
-   while a debugger left DHCSR's `C_DEBUGEN` set, which halts the core in Debug state (ARMv7-M ARM DDI 0403D C1.5,
-   C1.6.2). J-Link must read RESETREAS `SREQ` (no pin reset in this battery, so errata [136] does not apply) or DHCSR
-   `S_HALT`, the fresh app erased and bank 0 invalid (`0xFF`). The third passes the signature check: adafruit-nrfutil
-   must exit 0 having sent the stop packet that requests validation ("Activating new firmware"), the bootloader's
-   SHA-256 check fails and `dfu_image_activate` refuses, so J-Link must read neither a reset nor a halt, bank 0
-   invalid and the whole received image in it (`verifybin`). Then a J-Link reset brings the bootloader back in DFU.
+   signed by a random key or app E whose image changed after signing through CDC-only serial DFU. Bank 0 is marked
+   invalid and erased only once the init packet's signature is accepted (`erase_after_init_pkt` in
+   `dfu_single_bank.c`). The first two fail that check, which ends in `app_error_fault_handler`: a soft reset, or
+   `BKPT` while a debugger left DHCSR's `C_DEBUGEN` set, which halts the core in Debug state (ARMv7-M ARM DDI 0403D
+   C1.5, C1.6.2). J-Link must read RESETREAS `SREQ` (no pin reset in this battery, so errata [136] does not apply) or
+   DHCSR `S_HALT`, and the whole fresh app in bank 0 (`verifybin`), still marked valid; after a J-Link reset it runs.
+   The third passes the signature check, so a single bank cannot keep the app: adafruit-nrfutil must exit 0 having
+   sent the stop packet that requests validation ("Activating new firmware"), the bootloader's SHA-256 check fails and
+   `dfu_image_activate` refuses, so J-Link must read neither a reset nor a halt, bank 0 invalid (`0xFF`) and the whole
+   received image in it (`verifybin`). Then a J-Link reset brings the bootloader back in DFU.
 4. `serial-b`, `app-ran-b`: app B, signed with the test key, installs and runs.
 
 `--fail-at STEP` fails that step on purpose, to exercise cleanup. Every tool (JLinkExe, mcopy, adafruit-nrfutil, the FAT

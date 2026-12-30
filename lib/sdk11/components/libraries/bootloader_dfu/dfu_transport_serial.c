@@ -182,7 +182,7 @@ static void data_queue_flush(void)
 /**@brief       Function for handling the callback events from the dfu module.
  *              Callbacks are expected when \ref dfu_data_pkt_handle has been executed.
  *
- * @param[in]   packet  Packet type for which this callback is related. START_PACKET, DATA_PACKET.
+ * @param[in]   packet  Packet type for which this callback is related. START_PACKET, INIT_PACKET, DATA_PACKET.
  * @param[in]   result  Operation result code. NRF_SUCCESS when a queued operation was successful.
  * @param[in]   p_data  Pointer to the data to which the operation is related.
  */
