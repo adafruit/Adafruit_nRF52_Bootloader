@@ -335,8 +335,9 @@ static void check_dfu_mode(void) {
 
     // Initiate an update of the firmware.
     if (APP_ASKS_FOR_SINGLE_TAP_RESET() || uf2_dfu || serial_only_dfu) {
-      // If USB is not enumerated in 3s (eg. because we're running on battery), we restart into app.
-      bootloader_dfu_start(_ota_dfu, 3000, true);
+      // If USB is not enumerated in time (eg. because we're running on battery), we restart into app.
+      // Windows can take 7s. Single tap keeps 3s, since it gets here on every power-up.
+      bootloader_dfu_start(_ota_dfu, (uf2_dfu || serial_only_dfu) ? 8000 : 3000, true);
     } else {
       // No timeout if bootloader requires user action (double-reset).
       bootloader_dfu_start(_ota_dfu, 0, false);
